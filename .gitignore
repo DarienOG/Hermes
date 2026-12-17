@@ -23,3 +23,11 @@ htmlcov/
 # IDEs
 .vscode/
 .idea/
+
+# fxstop: credentials and local trade data
+fxstop/config.ini
+fxstop/state.json
+fxstop/state.tmp
+fxstop/journal.csv
+fxstop/heartbeat
+fxstop/watcher.log

@@ -25,3 +25,7 @@ python -m hermes.main
 
 - Scrapers and live feed integrations are intentionally not wired to external providers in this initial build.
 - Core model math is implemented and unit-tested to provide an executable foundation for Week 1 development.
+
+## Also in this repo
+
+- `fxstop/` — a standalone OANDA stop-loss manager for forex, unrelated to the engine above. See `fxstop/README.md`.
