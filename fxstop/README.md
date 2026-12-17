@@ -66,19 +66,54 @@ All numbers are in `config.ini`.
 ## Safety
 
 Practice account unless `config.ini` says `live = true`. In live mode every entry
-also makes you type `LIVE`. A practice token cannot trade on the live host.
+also shows the account id and makes you type `LIVE`. A practice token cannot
+trade on the live host.
+
+### Guards on every new trade
+
+All in the `[guards]` section of `config.ini`. A refused trade tells you why.
+
+| Guard | Default | Why |
+|---|---|---|
+| One trade per pair | always | No accidental doubles; no netting against a position you already hold |
+| Total open risk | 3% | Five "1%" trades in correlated pairs are one 5% bet |
+| Daily loss limit | 3R | Stops revenge trading; resets at midnight UTC |
+| Spread check | 10% of stop distance | Rollover and news spreads make a bad entry |
+| Slippage limit | 10% of stop distance | The order is cancelled rather than filled far from the quote |
+| Margin limit | 50% of free margin | The trade is shrunk, and says so, rather than strain the account |
+| Friday cutoff | 20:00 UTC | No new exposure right before the weekend gap |
+| Risk per trade | max 2% live | Catches a typo in the config |
+
+### Recovery
+
+Every trade is tagged at OANDA with its original stop. If the local `state.json`
+is lost, or you move to another computer, the watcher finds tagged trades and
+takes them over. A crash between a fill and saving to disk is covered the same way.
+
+## What it cannot protect you from
+
+- **Gaps.** A stop is not a guarantee. Over a weekend or a news release the fill
+  can be far beyond the stop, so a loss can exceed 1R. Nothing in software fixes
+  this; smaller size and fewer weekend positions do.
+- **Spread spikes.** OANDA triggers a long's stop on the bid. Around 5pm New York
+  the spread widens and can hit a tight trailed stop without the market moving.
+- **The watcher being down.** The last stop stays at OANDA, but nothing tells you
+  the trailing has stopped. Check `fx status` (it shows the last pass).
+- **Demo is kinder than live.** Practice fills have no slippage and no queue.
+  Start live at a fraction of the risk (0.25%) and compare the journal.
+- **Costs.** The journal's `r_net` column and the stats include overnight
+  financing; `r` is by price only. Commission, if your account type has it, is not included.
+- **The token.** It sits in plain text in `config.ini` and allows trading on the
+  account. Keep the file private and revoke the token if it is ever exposed.
 
 ## Things to know
 
 - `fx install` uses a launchd agent, which runs while you are logged in: turn on
   automatic login on the Mac mini so it survives a reboot.
-- It manages only trades opened through `fx`. Others on the account are left alone.
-- A stop is not a guarantee: on a gap (weekend open, news) the fill can be worse
-  than the stop price, so a loss can exceed 1R.
-- If you already hold the opposite position in a pair, OANDA nets the order
-  against it; `fx` reports this and manages nothing.
-- `journal.csv` holds every closed trade. R is measured by price against the
-  initial stop; the `pl` column is OANDA's realised P/L.
+- It manages only trades opened through `fx`. Others on the account are left
+  alone, though they count toward the open-risk limit if they have a stop.
+- Run the watcher on one computer only. Two watchers won't fight over stops, but
+  each keeps its own journal.
 
 ## Tests
 

@@ -214,7 +214,7 @@ class App:
 
         self.journal.delete(*self.journal.get_children())
         for x in reversed(journal[-200:]):
-            r = float(x["r"])
+            r = fx.row_r(x)
             self.journal.insert("", "end", tags=("up" if r > 0 else "down",), values=(
                 x["closed_at"][:10], x["instrument"], x["side"], "%+.2fR" % r,
                 "%s %s" % (x["pl"], x["currency"]), "%sh" % x["hours_held"]))
@@ -240,9 +240,12 @@ class App:
                 "\n\nThe stop is placed at OANDA with the order." % (
                     "Buy" if p["side"] == "long" else "Sell", "{:,}".format(int(float(p["units"]))), p["name"],
                     p["prec"], p["entry"], p["prec"], p["stop"], p["prec"], p["distance"],
-                    p["risk"], p["currency"], self.cfg.risk_percent))
+                    p["risk"], p["currency"], p["risk_percent"]))
+        if p["reduced"]:
+            text += "\n\nSize reduced to stay within the margin limit."
         if self.cfg.live:
-            typed = simpledialog.askstring("REAL MONEY", text + "\n\nType LIVE to send this order.", parent=self.root)
+            typed = simpledialog.askstring("REAL MONEY", text + "\n\nREAL MONEY, account %s.\nType LIVE to send this order."
+                                           % self.cfg.account, parent=self.root)
             if (typed or "").strip() != "LIVE":
                 return
         elif not messagebox.askokcancel("Send this practice order?", text, parent=self.root):

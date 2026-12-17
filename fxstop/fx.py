@@ -39,8 +39,9 @@ HOME = Path(os.environ.get("FX_HOME") or (
 HOME.mkdir(parents=True, exist_ok=True)
 CONFIG, STATE, JOURNAL, HEARTBEAT = (HOME / n for n in ("config.ini", "state.json", "journal.csv", "heartbeat"))
 LABEL = "com.fxstop.watcher"
-JOURNAL_FIELDS = ["closed_at", "trade_id", "instrument", "side", "units", "entry",
-                  "initial_stop", "exit", "r", "pl", "currency", "hours_held"]
+JOURNAL_FIELDS = ["closed_at", "trade_id", "instrument", "side", "units", "entry", "initial_stop",
+                  "exit", "r", "r_net", "pl", "financing", "currency", "hours_held"]
+TAG = "fxstop"                               # marks our trades at the broker
 
 
 class FxError(Exception):
@@ -108,6 +109,17 @@ class Settings:
         self.min_mult = float(r.get("tightest_multiple", 1.0))
         self.tighten_per_r = float(r.get("tighten_per_r", 0.5))
         self.interval = int(r.get("interval_seconds", 60))
+        g = cp["guards"] if cp.has_section("guards") else {}
+        self.max_open_risk = float(g.get("max_open_risk_percent", 3.0))
+        self.max_daily_loss_r = float(g.get("max_daily_loss_r", 3.0))
+        self.max_spread_pct = float(g.get("max_spread_percent_of_stop", 10.0))
+        self.max_slippage_pct = float(g.get("max_slippage_percent_of_stop", 10.0))
+        self.max_margin_pct = float(g.get("max_margin_percent", 50.0))
+        cutoff = g.get("friday_cutoff_utc", "20").strip()
+        self.friday_cutoff = int(cutoff) if cutoff else None
+        if not 0 < self.risk_percent <= (2.0 if self.live else 10.0):
+            raise FxError("risk_percent = %g is outside the allowed range (max 2 on a live account)"
+                          % self.risk_percent)
         if not self.token or not self.account:
             raise FxError("No credentials. Copy config.example.ini to %s and fill in "
                           "your OANDA token and account id." % path)
@@ -184,10 +196,17 @@ class Oanda:
             raise FxError("no %s->%s conversion rate from OANDA" % (quote, home_currency))
         return bid, ask, p.get("tradeable", True), conv
 
-    def market_order(self, name, units, stop_price):
+    def market_order(self, name, units, stop_price, price_bound):
+        """Fill-or-kill at no worse than `price_bound`, stop attached, trade tagged as ours."""
         return self.request("POST", self.acct + "/orders", body={"order": {
             "type": "MARKET", "instrument": name, "units": units, "timeInForce": "FOK",
-            "positionFill": "DEFAULT", "stopLossOnFill": {"price": stop_price, "timeInForce": "GTC"}}})
+            "positionFill": "DEFAULT", "priceBound": price_bound,
+            "stopLossOnFill": {"price": stop_price, "timeInForce": "GTC"},
+            "tradeClientExtensions": {"tag": TAG, "comment": "stop=" + stop_price}}})
+
+    def tag_trade(self, trade_id, stop_price):
+        return self.request("PUT", self.acct + "/trades/%s/clientExtensions" % trade_id,
+                            body={"clientExtensions": {"tag": TAG, "comment": "stop=" + stop_price}})
 
     def set_stop(self, trade_id, stop_price):
         return self.request("PUT", self.acct + "/trades/%s/orders" % trade_id,
@@ -227,9 +246,16 @@ def update_state(change):
 
 
 def journal_close(s, trade_id, closed):
-    """Append a closed trade to the journal. Returns its R."""
+    """Append a closed trade to the journal. Returns its R.
+
+    `r` is measured by price. `r_net` is what the account actually made or lost,
+    overnight financing included, divided by the money that was at risk."""
     exit_price = float(closed["averageClosePrice"])
     r = r_multiple(s["side"], s["entry"], s["initial_stop"], exit_price)
+    financing = float(closed.get("financing") or 0)
+    net = ""
+    if s.get("risk_amount") and closed.get("realizedPL") not in (None, ""):
+        net = "%.2f" % ((float(closed["realizedPL"]) + financing) / s["risk_amount"])
     hours = (parse_time(closed["closeTime"]) - parse_time(s["opened"])).total_seconds() / 3600
     new = not JOURNAL.exists()
     with JOURNAL.open("a", newline="") as f:
@@ -239,9 +265,15 @@ def journal_close(s, trade_id, closed):
         w.writerow({"closed_at": closed["closeTime"][:19] + "Z", "trade_id": trade_id,
                     "instrument": s["instrument"], "side": s["side"], "units": s["units"],
                     "entry": s["entry"], "initial_stop": s["initial_stop"], "exit": exit_price,
-                    "r": "%.2f" % r, "pl": closed.get("realizedPL", ""), "currency": s["currency"],
+                    "r": "%.2f" % r, "r_net": net, "pl": closed.get("realizedPL", ""),
+                    "financing": "%.2f" % financing, "currency": s["currency"],
                     "hours_held": "%.1f" % hours})
     return r
+
+
+def row_r(row):
+    """A journal row's R: net of costs when known, else by price."""
+    return float(row.get("r_net") or row["r"])
 
 
 def parse_time(t):
@@ -279,6 +311,33 @@ def normalise(pair):
 
 # ---------------------------------------------------------------- commands
 
+def check_guards(api, cfg, name, acct, open_now, spread, distance, now=None):
+    """Refuse a new trade that breaks one of the account-level rules."""
+    now = now or datetime.now(timezone.utc)
+    if any(t.get("instrument") == name for t in open_now.values()):
+        raise FxError("there is already an open %s trade (one per pair)" % name)
+    if cfg.friday_cutoff is not None and now.weekday() == 4 and now.hour >= cfg.friday_cutoff:
+        raise FxError("no new trades this close to the weekend (gap risk)")
+    if spread > cfg.max_spread_pct / 100 * distance:
+        raise FxError("the %s spread is unusually wide right now (%.0f%% of the stop distance) - try later"
+                      % (name, 100 * spread / distance))
+    today = now.strftime("%Y-%m-%d")
+    lost = -sum(row_r(x) for x in journal_rows() if x["closed_at"][:10] == today)
+    if cfg.max_daily_loss_r and lost >= cfg.max_daily_loss_r:
+        raise FxError("down %.1fR today - no new trades until tomorrow (UTC)" % lost)
+    nav, cur, at_risk = float(acct["NAV"]), acct["currency"], 0.0
+    for t in open_now.values():
+        order = t.get("stopLossOrder")
+        if order:
+            units = float(t["currentUnits"])
+            per_unit = (float(t["price"]) - float(order["price"])) * (1 if units > 0 else -1)
+            if per_unit > 0:
+                at_risk += per_unit * abs(units) * api.price(t["instrument"], cur)[3]
+    if 100 * at_risk / nav + cfg.risk_percent > cfg.max_open_risk + 0.1 * cfg.risk_percent:
+        raise FxError("open trades already risk %.1f%% of the account (limit %g%%)"
+                      % (100 * at_risk / nav, cfg.max_open_risk))
+
+
 def plan_trade(api, cfg, side, pair):
     """Work out size and stop for a new trade. Sends nothing."""
     name = normalise(pair)
@@ -294,12 +353,26 @@ def plan_trade(api, cfg, side, pair):
     entry = ask if side == "long" else bid          # exits happen on the other side,
     distance = cfg.start_mult * vol                 # so the spread is inside the risk
     stop = round(entry - d * distance, prec)
-    units = position_size(nav, cfg.risk_percent, abs(entry - stop), conv, meta.get("tradeUnitsPrecision", 0))
+    check_guards(api, cfg, name, acct, api.open_trades(), ask - bid, distance)
+
+    unit_prec = meta.get("tradeUnitsPrecision", 0)
+    units = position_size(nav, cfg.risk_percent, abs(entry - stop), conv, unit_prec)
+    # Never let one trade take more than a set share of the free margin.
+    reduced = False
+    if meta.get("marginRate") and acct.get("marginAvailable"):
+        ceiling = (cfg.max_margin_pct / 100 * float(acct["marginAvailable"])
+                   / (entry * conv * float(meta["marginRate"])))
+        if units > ceiling:
+            units, reduced = math.floor(ceiling * 10 ** unit_prec) / 10 ** unit_prec, True
     if units < float(meta.get("minimumTradeSize", 1)):
         raise FxError("account too small for the minimum %s trade at this risk" % name)
+    # Worst fill we accept: past this the order is cancelled instead of filled.
+    bound = round(entry + d * cfg.max_slippage_pct / 100 * distance, prec)
+    risk = units * abs(entry - stop) * conv
     return {"name": name, "side": side, "units": ("%f" % units).rstrip("0").rstrip("."),
-            "entry": entry, "stop": stop, "prec": prec, "distance": distance, "tradeable": tradeable,
-            "risk": units * abs(entry - stop) * conv, "currency": cur, "nav": nav}
+            "entry": entry, "stop": stop, "bound": bound, "prec": prec, "distance": distance,
+            "tradeable": tradeable, "reduced": reduced, "conv": conv,
+            "risk": risk, "risk_percent": 100 * risk / nav, "currency": cur, "nav": nav}
 
 
 def send_trade(api, plan):
@@ -308,18 +381,41 @@ def send_trade(api, plan):
         raise FxError("%s is not tradeable right now (market closed?)" % plan["name"])
     prec = plan["prec"]
     resp = api.market_order(plan["name"], ("-" if plan["side"] == "short" else "") + plan["units"],
-                            "%.*f" % (prec, plan["stop"]))
+                            "%.*f" % (prec, plan["stop"]), "%.*f" % (prec, plan["bound"]))
     opened = (resp.get("orderFillTransaction") or {}).get("tradeOpened")
     if not opened:
         cancel = resp.get("orderCancelTransaction") or resp.get("orderRejectTransaction") or {}
-        raise FxError("order not opened: %s" % (cancel.get("reason") or cancel.get("rejectReason")
-                      or "it reduced an existing opposite position instead"))
+        reason = cancel.get("reason") or cancel.get("rejectReason") or "unknown reason"
+        if reason == "BOUNDS_VIOLATION":
+            reason = "price moved too far before the order could fill - nothing was traded"
+        raise FxError("order not opened: %s" % reason)
     fill = float(opened["price"])
-    record = {"instrument": plan["name"], "side": plan["side"], "units": float(opened["units"]),
+    units = float(opened["units"])
+    record = {"instrument": plan["name"], "side": plan["side"], "units": units,
               "entry": fill, "initial_stop": plan["stop"], "peak": fill, "currency": plan["currency"],
+              "risk_amount": abs(units) * abs(fill - plan["stop"]) * plan["conv"],
               "opened": resp["orderFillTransaction"]["time"]}
     update_state(lambda state: state.__setitem__(opened["tradeID"], record))
     return opened["tradeID"], fill
+
+
+def adopt_orphans(api, state, open_now, say):
+    """Take over trades that carry our tag at the broker but are missing from the
+    local state: a crash right after a fill, or a move to another computer."""
+    cur = None
+    for tid, t in open_now.items():
+        ext = t.get("clientExtensions") or {}
+        if tid in state or ext.get("tag") != TAG or not ext.get("comment", "").startswith("stop="):
+            continue
+        cur = cur or api.summary()["currency"]
+        units, entry, stop = float(t["initialUnits"]), float(t["price"]), float(ext["comment"][5:])
+        record = {"instrument": t["instrument"], "side": "long" if units > 0 else "short", "units": units,
+                  "entry": entry, "initial_stop": stop, "peak": entry, "currency": cur,
+                  "risk_amount": abs(units) * abs(entry - stop) * api.price(t["instrument"], cur)[3],
+                  "opened": t["openTime"]}
+        state[tid] = record
+        update_state(lambda fresh: fresh.setdefault(tid, record))
+        say("%s %s found at the broker - now managing it" % (record["instrument"], record["side"]))
 
 
 def open_trade(api, cfg, side, pair, dry=False, confirm=input):
@@ -330,11 +426,13 @@ def open_trade(api, cfg, side, pair, dry=False, confirm=input):
     print("  entry  ~%.*f" % (prec, p["entry"]))
     print("  stop    %.*f   %s" % (prec, p["stop"], dim("%.1fx ATR(%d, %s) = %.*f away" % (
         cfg.start_mult, cfg.atr_period, cfg.timeframe, prec, p["distance"]))))
-    print("  risk    %.2f %s   %s" % (p["risk"], p["currency"], dim("%.2f%% of %.2f" % (cfg.risk_percent, p["nav"]))))
+    print("  risk    %.2f %s   %s" % (p["risk"], p["currency"], dim("%.2f%% of %.2f" % (p["risk_percent"], p["nav"]))))
+    if p["reduced"]:
+        print("  " + paint("size reduced to stay within the margin limit", "33"))
     if dry:
         print(dim("\n  dry run - nothing sent\n"))
         return None
-    if cfg.live and confirm("\n  REAL MONEY. Type LIVE to send: ").strip() != "LIVE":
+    if cfg.live and confirm("\n  REAL MONEY, account %s. Type LIVE to send: " % cfg.account).strip() != "LIVE":
         raise FxError("cancelled")
     tid, fill = send_trade(api, p)
     print("\n  %s filled at %.*f - stop is live at the broker.\n" % (paint("OK", "32"), prec, fill))
@@ -347,8 +445,9 @@ def open_trade(api, cfg, side, pair, dry=False, confirm=input):
 def tick(api, cfg, say=log):
     """One pass: journal anything that closed, trail everything still open."""
     state = load_state()
+    live = api.open_trades()
+    adopt_orphans(api, state, live, say)
     if state:
-        live = api.open_trades()
         cur, peaks = None, {}
         for tid, s in state.items():
             try:
@@ -360,8 +459,8 @@ def tick(api, cfg, say=log):
                 cur = cur or api.summary()["currency"]
                 trail_one(api, cfg, tid, s, live[tid], cur, say)
                 peaks[tid] = s["peak"]
-            except FxError as e:
-                say("%s: %s" % (s["instrument"], e))
+            except Exception as e:               # one bad trade must not stop the others
+                say("%s: %s" % (s["instrument"], e if isinstance(e, FxError) else repr(e)))
 
         def remember(fresh):
             for tid, peak in peaks.items():
@@ -493,7 +592,7 @@ def cmd_close(api, cfg, pair):
 
 
 def stats(rows):
-    rs = [float(x["r"]) for x in rows]
+    rs = [row_r(x) for x in rows]
     wins, losses = [r for r in rs if r > 0], [r for r in rs if r <= 0]
     return {"trades": len(rs), "win_rate": len(wins) / len(rs), "expectancy": sum(rs) / len(rs),
             "total": sum(rs), "avg_win": sum(wins) / len(wins) if wins else 0.0,
@@ -517,7 +616,7 @@ def cmd_stats():
     print()
     for x in rows[-10:]:
         print("  %s  %s %-5s  %s  %s" % (x["closed_at"][:10], x["instrument"], x["side"],
-                                         signed(float(x["r"])), dim("%sh" % x["hours_held"])))
+                                         signed(row_r(x)), dim("%sh" % x["hours_held"])))
     st = stats(rows)
     print("\n  %s trades   %.0f%% winners   avg win %s   avg loss %s" % (
         bold(str(st["trades"])), 100 * st["win_rate"], signed(st["avg_win"]), signed(st["avg_loss"])))
