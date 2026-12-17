@@ -4,7 +4,8 @@
 Run it:    python3 fx_app.py
 Build it:  ./build_app.sh   (makes a double-clickable Mac app)
 
-While the window is open it trails the stops itself. If the background
+Prices are streamed from OANDA as they change. While the window is open it
+trails the stops itself. If the background
 watcher is installed ("Keep running 24/7"), that does the trailing and the
 window just shows what is going on.
 """
@@ -30,6 +31,12 @@ class App:
         self.cfg = self.api = None
         self.busy = False
         self.last_tick = 0.0
+        self.started = False
+        self.rows = []                    # open trades from the last refresh
+        self.prices = {}                  # instrument -> (bid, ask) strings, live
+        self.streaming = ()               # instruments the current stream covers
+        self.stream_id = 0
+        self.last_beat = 0.0              # last time the stream said anything
         root.title("Hermes FX")
         root.geometry("760x520")
         root.minsize(680, 440)
@@ -64,8 +71,15 @@ class App:
         self.buy.pack(side="left", padx=(12, 4))
         self.sell = ttk.Button(entry, text="Sell", command=lambda: self.plan("short"))
         self.sell.pack(side="left")
-        self.risk = ttk.Label(entry, text="", foreground=GREY)
-        self.risk.pack(side="left", padx=14)
+        self.quote = ttk.Label(entry, text="", font=("Menlo", 15))
+        self.quote.pack(side="left", padx=(16, 0))
+        self.spread = ttk.Label(entry, text="", foreground=GREY)
+        self.spread.pack(side="left", padx=10)
+        self.pair.bind("<<ComboboxSelected>>", lambda e: self.follow())
+        self.pair.bind("<Return>", lambda e: self.follow())
+        self.pair.bind("<FocusOut>", lambda e: self.follow())
+        self.risk = ttk.Label(pad, text="", foreground=GREY)
+        self.risk.pack(anchor="w", pady=(0, 10))
 
         tabs = ttk.Notebook(pad)
         tabs.pack(fill="both", expand=True)
@@ -141,8 +155,13 @@ class App:
         live = self.cfg.live
         self.mode.config(text="LIVE - REAL MONEY" if live else "PRACTICE",
                          bg=RED if live else "#ddf4ff", fg="white" if live else "#0969da")
-        self.risk.config(text="risks %g%% per trade, stop at %gx ATR" % (self.cfg.risk_percent, self.cfg.start_mult))
-        self.refresh()
+        self.risk.config(text="Each trade risks %g%% of the account, first stop at %gx ATR"
+                         % (self.cfg.risk_percent, self.cfg.start_mult))
+        self.follow()
+        if not self.started:              # the loops start once, even if settings are saved again
+            self.started = True
+            self.refresh()
+            self.paint()
 
     def settings(self):
         win = tk.Toplevel(self.root)
@@ -171,6 +190,62 @@ class App:
             self.connect()
         ttk.Button(box, text="Save", command=save).grid(row=5, column=0, sticky="e", pady=(12, 0))
 
+    # ------------------------------------------------------------ live prices
+
+    def follow(self):
+        """Stream prices for the chosen pair and every open trade."""
+        if not self.api:
+            return
+        wanted = {t["instrument"] for t in self.rows}
+        try:
+            wanted.add(fx.normalise(self.pair.get()))
+        except fx.FxError:
+            pass
+        wanted = tuple(sorted(wanted))
+        if wanted and wanted != self.streaming:
+            self.streaming = wanted
+            self.stream_id += 1
+            threading.Thread(target=self.feed, args=(self.stream_id, wanted), daemon=True).start()
+
+    def feed(self, stream_id, instruments):
+        """Background thread: keep self.prices current until a newer stream replaces this one."""
+        while stream_id == self.stream_id:
+            try:
+                for tick in self.api.stream_prices(instruments):
+                    if stream_id != self.stream_id:
+                        return
+                    self.last_beat = time.time()
+                    if tick:
+                        self.prices[tick[0]] = (tick[1], tick[2])
+            except Exception:
+                pass
+            time.sleep(2)                 # dropped: wait a moment, then reconnect
+
+    def paint(self):
+        """Ten times a second: put the newest prices on screen."""
+        try:
+            name = fx.normalise(self.pair.get())
+        except fx.FxError:
+            name = None
+        live = time.time() - self.last_beat < 15
+        if name in self.prices and live:
+            bid, ask = self.prices[name]
+            pip = 10.0 ** -(len(bid.partition(".")[2]) - 1)
+            self.quote.config(text="%s / %s" % (bid, ask))
+            self.spread.config(text="spread %.1f pips" % ((float(ask) - float(bid)) / pip))
+        else:
+            self.quote.config(text="")
+            self.spread.config(text="connecting to live prices..." if name else "")
+        for t in self.rows:
+            if t["instrument"] in self.prices and self.trades.exists(t["id"]):
+                bid, ask = self.prices[t["instrument"]]
+                now = bid if t["side"] == "long" else ask
+                r = fx.r_multiple(t["side"], t["entry"], t["initial_stop"], float(now))
+                self.trades.set(t["id"], "now", now)
+                self.trades.set(t["id"], "r", "%+.2fR" % r)
+                self.trades.item(t["id"], tags=("up" if r > 0 else "down",))
+        self.root.after(100, self.paint)
+
     # ------------------------------------------------------------ refresh
 
     def refresh(self):
@@ -191,6 +266,8 @@ class App:
     def show(self, data):
         snap, journal, other = data
         self.busy = False
+        self.rows = snap["rows"]
+        self.follow()
         self.nav.config(text="{:,.2f} {}".format(snap["nav"], snap["currency"]))
         self.watch.config(text="Stops are being trailed by the background watcher - you can close this window."
                           if other else "Stops are being trailed while this window is open.")
@@ -198,7 +275,8 @@ class App:
             self.forever.config(text="Stop running 24/7" if fx.watcher_installed() else "Keep running 24/7")
         else:
             self.forever.config(state="disabled")
-        self.status.config(text="Updated %s" % time.strftime("%H:%M:%S"), foreground=GREY)
+        self.status.config(text="Prices are live. Account and stops updated %s" % time.strftime("%H:%M:%S"),
+                           foreground=GREY)
 
         chosen = self.trades.selection()
         self.trades.delete(*self.trades.get_children())

@@ -196,6 +196,23 @@ class Oanda:
             raise FxError("no %s->%s conversion rate from OANDA" % (quote, home_currency))
         return bid, ask, p.get("tradeable", True), conv
 
+    def stream_prices(self, instruments):
+        """Yield (instrument, bid, ask) as OANDA publishes each price change, and
+        None for its keep-alive message every 5 seconds. Prices are strings."""
+        url = (self.base.replace("//api-", "//stream-") + self.acct + "/pricing/stream?"
+               + urllib.parse.urlencode({"instruments": ",".join(instruments)}))
+        req = urllib.request.Request(url, headers={"Authorization": "Bearer " + self.token})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                for line in resp:
+                    msg = json.loads(line)
+                    if msg.get("type") == "PRICE" and msg.get("bids") and msg.get("asks"):
+                        yield msg["instrument"], msg["bids"][0]["price"], msg["asks"][0]["price"]
+                    else:
+                        yield None
+        except (OSError, ValueError) as e:
+            raise FxError("price stream: %s" % e)
+
     def market_order(self, name, units, stop_price, price_bound):
         """Fill-or-kill at no worse than `price_bound`, stop attached, trade tagged as ours."""
         return self.request("POST", self.acct + "/orders", body={"order": {
@@ -552,7 +569,7 @@ def snapshot(api, cfg):
         order = live[tid].get("stopLossOrder")
         stop = float(order["price"]) if order else None
         rows.append({"id": tid, "instrument": s["instrument"], "side": s["side"], "units": abs(s["units"]),
-                     "entry": s["entry"], "now": now, "stop": stop,
+                     "entry": s["entry"], "now": now, "stop": stop, "initial_stop": s["initial_stop"],
                      "prec": api.instrument(s["instrument"])["displayPrecision"],
                      "r": r_multiple(s["side"], s["entry"], s["initial_stop"], now),
                      "worst": r_multiple(s["side"], s["entry"], s["initial_stop"], stop) if stop else None})
