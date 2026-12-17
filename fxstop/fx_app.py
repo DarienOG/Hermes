@@ -5,9 +5,8 @@ Run it:    python3 fx_app.py
 Build it:  ./build_app.sh   (makes a double-clickable Mac app)
 
 Prices are streamed from OANDA as they change. While the window is open it
-trails the stops itself. If the background
-watcher is installed ("Keep running 24/7"), that does the trailing and the
-window just shows what is going on.
+trails the stops itself. If the background watcher is installed ("Run 24/7"),
+that does the trailing and the window just shows what is going on.
 """
 import os
 import queue
@@ -15,101 +14,333 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+from datetime import datetime, timezone
+from tkinter import font as tkfont
+from tkinter import ttk
 
 import fx
 
 PAIRS = ["EUR_USD", "GBP_USD", "USD_JPY", "AUD_USD", "USD_CAD", "USD_CHF", "NZD_USD",
          "EUR_JPY", "GBP_JPY", "EUR_GBP", "AUD_JPY", "EUR_AUD", "XAU_USD"]
-GREEN, RED, GREY = "#1a7f37", "#cf222e", "#6e7781"
 REFRESH_MS = 5000
+
+# Palette
+BG, CARD, RAISED, LINE = "#0b0e14", "#131823", "#1b2231", "#232b3b"
+TEXT, MUTE, FAINT = "#e9edf5", "#8a93a6", "#59627a"
+GREEN, GREEN_HI, RED, RED_HI = "#1fa97a", "#27c08d", "#e5484d", "#f2585d"
+BLUE, AMBER = "#4c8dff", "#f5b93a"
+UP, DOWN = "#2fd39a", "#ff6369"                 # text colours for gains and losses
+
+SANS = MONO = "TkDefaultFont"
+
+
+def pick_fonts(root):
+    global SANS, MONO
+    have = set(tkfont.families(root))
+    SANS = next((f for f in ("SF Pro Display", "Inter", "Helvetica Neue", "Segoe UI", "DejaVu Sans") if f in have), SANS)
+    MONO = next((f for f in ("SF Mono", "JetBrains Mono", "Menlo", "Consolas", "DejaVu Sans Mono") if f in have), MONO)
+
+
+def label(parent, text="", size=12, color=TEXT, weight="normal", mono=False, **kw):
+    return tk.Label(parent, text=text, bg=kw.pop("bg", parent["bg"]), fg=color,
+                    font=(MONO if mono else SANS, size, weight), **kw)
+
+
+class Button(tk.Canvas):
+    """A flat rounded button, optionally with a second line (used for the price)."""
+
+    def __init__(self, parent, text, command, width=120, height=36, fill=RAISED, hover=LINE,
+                 fg=TEXT, size=11, radius=9, sub=None):
+        super().__init__(parent, width=width, height=height, bg=parent["bg"], highlightthickness=0, cursor="hand2")
+        self.command, self.fill, self.hover, self.fg, self.enabled = command, fill, hover, fg, True
+        w, h, r = width, height, radius
+        points = [r, 0, w - r, 0, w, 0, w, r, w, h - r, w, h, w - r, h, r, h, 0, h, 0, h - r, 0, r, 0, 0]
+        self.shape = self.create_polygon(points, smooth=True, fill=fill, outline="")
+        two = sub is not None
+        self.title = self.create_text(w / 2, h * (0.30 if two else 0.5), text=text, fill=fg,
+                                      font=(SANS, size, "bold"))
+        self.sub = self.create_text(w / 2, h * 0.66, text=sub or "", fill=fg, font=(MONO, 14, "bold")) if two else None
+        self.bind("<Enter>", lambda e: self.enabled and self.itemconfig(self.shape, fill=self.hover))
+        self.off = fill if fill == parent["bg"] else RAISED     # text-only buttons stay flat when disabled
+        self.bind("<Leave>", lambda e: self.itemconfig(self.shape, fill=self.fill if self.enabled else self.off))
+        self.bind("<Button-1>", lambda e: self.enabled and self.command())
+
+    def set_text(self, text):
+        self.itemconfig(self.title, text=text)
+
+    def set_sub(self, text):
+        self.itemconfig(self.sub, text=text)
+
+    def set_enabled(self, on):
+        self.enabled = on
+        self.itemconfig(self.shape, fill=self.fill if on else self.off)
+        for item in (self.title, self.sub):
+            if item:
+                self.itemconfig(item, fill=self.fg if on else FAINT)
+        self.config(cursor="hand2" if on else "arrow")
+
+
+def card(parent, **pack):
+    frame = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+    if pack:
+        frame.pack(**pack)
+    return frame
 
 
 class App:
     def __init__(self, root):
         self.root, self.results = root, queue.Queue()
         self.cfg = self.api = None
-        self.busy = False
+        self.busy = self.started = False
         self.last_tick = 0.0
-        self.started = False
         self.rows = []                    # open trades from the last refresh
+        self.journal = []
+        self.live_cells = {}              # trade id -> (now label, result label)
+        self.shown = None                 # what the trades table currently shows
         self.prices = {}                  # instrument -> (bid, ask) strings, live
-        self.streaming = ()               # instruments the current stream covers
+        self.streaming = ()
         self.stream_id = 0
-        self.last_beat = 0.0              # last time the stream said anything
+        self.last_beat = 0.0
+        self.tab = "open"
+        self.sheet_frame = None
         root.title("Hermes FX")
-        root.geometry("760x520")
-        root.minsize(680, 440)
+        root.geometry("980x680")
+        root.minsize(940, 640)
+        root.configure(bg=BG)
+        pick_fonts(root)
+        self.style()
         self.build()
         self.root.after(100, self.pump)
         self.connect()
 
     # ------------------------------------------------------------ layout
 
+    def style(self):
+        st = ttk.Style()
+        st.theme_use("clam")              # the one theme that honours colours on every platform
+        st.configure("TCombobox", fieldbackground=RAISED, background=RAISED, foreground=TEXT, arrowcolor=MUTE,
+                     bordercolor=LINE, lightcolor=RAISED, darkcolor=RAISED, padding=7,
+                     selectbackground=RAISED, selectforeground=TEXT)
+        st.map("TCombobox", fieldbackground=[("readonly", RAISED)], bordercolor=[("focus", BLUE)])
+        for key, value in (("background", RAISED), ("foreground", TEXT), ("selectBackground", BLUE),
+                           ("selectForeground", "white"), ("font", (SANS, 12))):
+            self.root.option_add("*TCombobox*Listbox." + key, value)
+
     def build(self):
-        pad = ttk.Frame(self.root, padding=18)
-        pad.pack(fill="both", expand=True)
+        page = tk.Frame(self.root, bg=BG, padx=26, pady=20)
+        page.pack(fill="both", expand=True)
+        self.page = page
 
-        head = ttk.Frame(pad)
-        head.pack(fill="x")
-        self.nav = ttk.Label(head, text="-", font=("Helvetica", 26, "bold"))
-        self.nav.pack(side="left")
-        self.mode = tk.Label(head, text="", font=("Helvetica", 11, "bold"), padx=8, pady=2)
-        self.mode.pack(side="left", padx=12)
-        ttk.Button(head, text="Settings", command=self.settings).pack(side="right")
-        self.forever = ttk.Button(head, text="Keep running 24/7", command=self.toggle_forever)
-        self.forever.pack(side="right", padx=8)
-        self.watch = ttk.Label(pad, text="", foreground=GREY)
-        self.watch.pack(anchor="w", pady=(2, 14))
+        # top bar
+        bar = tk.Frame(page, bg=BG)
+        bar.pack(fill="x")
+        label(bar, "H E R M E S", 11, TEXT, "bold").pack(side="left")
+        label(bar, "  F X", 11, BLUE, "bold").pack(side="left")
+        self.mode = tk.Label(bar, text="", font=(SANS, 9, "bold"), padx=9, pady=3, bg=BG, fg=BG)
+        self.mode.pack(side="left", padx=16)
+        Button(bar, "Settings", self.settings, 86, 30, fill=BG, hover=RAISED, fg=MUTE, size=10).pack(side="right")
+        self.forever = Button(bar, "Run 24/7", self.toggle_forever, 96, 30, fill=BG, hover=RAISED, fg=MUTE, size=10)
+        self.forever.pack(side="right", padx=4)
+        self.watch = label(bar, "", 10, MUTE)
+        self.watch.pack(side="right", padx=(0, 10))
+        self.dot = label(bar, "\u25cf", 9, FAINT)
+        self.dot.pack(side="right", padx=(0, 5))
 
-        entry = ttk.Frame(pad)
-        entry.pack(fill="x", pady=(0, 14))
-        self.pair = ttk.Combobox(entry, values=PAIRS, width=12, font=("Helvetica", 14))
+        # tiles
+        tiles = tk.Frame(page, bg=BG)
+        tiles.pack(fill="x", pady=(18, 12))
+        self.tile_value, self.tile_note = {}, {}
+        for i, (key, caption) in enumerate((("nav", "ACCOUNT VALUE"), ("risk", "OPEN RISK"),
+                                            ("today", "TODAY"), ("edge", "EXPECTANCY"))):
+            tiles.columnconfigure(i, weight=3 if key == "nav" else 2, uniform="tiles")
+            box = card(tiles)
+            box.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 10, 0))
+            inner = tk.Frame(box, bg=CARD, padx=16, pady=13)
+            inner.pack(fill="both")
+            label(inner, caption, 8, FAINT, "bold").pack(anchor="w")
+            self.tile_value[key] = label(inner, "\u2014", 21, TEXT, "bold", mono=True)
+            self.tile_value[key].pack(anchor="w", pady=(5, 1))
+            self.tile_note[key] = label(inner, " ", 9, MUTE)
+            self.tile_note[key].pack(anchor="w")
+
+        # order ticket
+        ticket = card(page, fill="x")
+        inner = tk.Frame(ticket, bg=CARD, padx=18, pady=16)
+        inner.pack(fill="x")
+        left = tk.Frame(inner, bg=CARD)
+        left.pack(side="left")
+        label(left, "PAIR", 8, FAINT, "bold").pack(anchor="w")
+        self.pair = ttk.Combobox(left, values=PAIRS, width=9, font=(SANS, 14, "bold"))
         self.pair.set(PAIRS[0])
-        self.pair.pack(side="left")
-        self.buy = ttk.Button(entry, text="Buy", command=lambda: self.plan("long"))
-        self.buy.pack(side="left", padx=(12, 4))
-        self.sell = ttk.Button(entry, text="Sell", command=lambda: self.plan("short"))
-        self.sell.pack(side="left")
-        self.quote = ttk.Label(entry, text="", font=("Menlo", 15))
-        self.quote.pack(side="left", padx=(16, 0))
-        self.spread = ttk.Label(entry, text="", foreground=GREY)
-        self.spread.pack(side="left", padx=10)
-        self.pair.bind("<<ComboboxSelected>>", lambda e: self.follow())
-        self.pair.bind("<Return>", lambda e: self.follow())
-        self.pair.bind("<FocusOut>", lambda e: self.follow())
-        self.risk = ttk.Label(pad, text="", foreground=GREY)
-        self.risk.pack(anchor="w", pady=(0, 10))
+        self.pair.pack(anchor="w", pady=(6, 0))
+        for event in ("<<ComboboxSelected>>", "<Return>", "<FocusOut>"):
+            self.pair.bind(event, lambda e: self.follow())
 
-        tabs = ttk.Notebook(pad)
-        tabs.pack(fill="both", expand=True)
+        mid = tk.Frame(inner, bg=CARD)
+        mid.pack(side="left", padx=26)
+        label(mid, "SPREAD", 8, FAINT, "bold").pack(anchor="w")
+        self.spread = label(mid, "\u2014", 14, TEXT, "bold", mono=True)
+        self.spread.pack(anchor="w", pady=(8, 0))
+        rule = tk.Frame(inner, bg=CARD)
+        rule.pack(side="left")
+        label(rule, "EACH TRADE", 8, FAINT, "bold").pack(anchor="w")
+        self.risk = label(rule, "", 11, MUTE, justify="left")
+        self.risk.pack(anchor="w", pady=(6, 0))
 
-        open_tab = ttk.Frame(tabs, padding=(0, 8, 0, 0))
-        tabs.add(open_tab, text="  Open trades  ")
-        self.trades = self.table(open_tab, [("pair", "Pair", 80), ("side", "Side", 55), ("units", "Units", 85),
-                                            ("entry", "Entry", 85), ("now", "Now", 85), ("r", "Result", 70),
-                                            ("stop", "Stop", 85), ("worst", "If stopped now", 110)])
-        ttk.Button(open_tab, text="Close selected trade", command=self.close).pack(anchor="e", pady=(8, 0))
+        self.buy = Button(inner, "BUY", lambda: self.plan("long"), 150, 58, GREEN, GREEN_HI, "white", 9, sub="\u2014")
+        self.buy.pack(side="right")
+        self.sell = Button(inner, "SELL", lambda: self.plan("short"), 150, 58, RED, RED_HI, "white", 9, sub="\u2014")
+        self.sell.pack(side="right", padx=10)
 
-        journal_tab = ttk.Frame(tabs, padding=(0, 8, 0, 0))
-        tabs.add(journal_tab, text="  Journal  ")
-        self.summary = ttk.Label(journal_tab, text="No closed trades yet", foreground=GREY)
-        self.summary.pack(anchor="w", pady=(0, 8))
-        self.journal = self.table(journal_tab, [("date", "Closed", 95), ("pair", "Pair", 80), ("side", "Side", 55),
-                                                ("r", "Result", 70), ("pl", "P/L", 90), ("held", "Held", 70)])
+        # tabs
+        tabs = tk.Frame(page, bg=BG)
+        tabs.pack(fill="x", pady=(20, 8))
+        self.tab_labels = {}
+        for key, title in (("open", "Open trades"), ("journal", "Journal")):
+            t = label(tabs, title, 12, MUTE, "bold", cursor="hand2")
+            t.pack(side="left", padx=(0, 22))
+            t.bind("<Button-1>", lambda e, k=key: self.show_tab(k))
+            self.tab_labels[key] = t
+        self.summary = label(tabs, "", 10, MUTE)
+        self.summary.pack(side="right")
 
-        self.status = ttk.Label(pad, text="", foreground=GREY)
-        self.status.pack(anchor="w", pady=(10, 0))
+        self.status = label(page, "", 9, FAINT)
+        self.status.pack(side="bottom", anchor="w", pady=(10, 0))
+        self.table = card(page, fill="both", expand=True)
+        self.body = None
+        self.show_tab("open")
 
-    def table(self, parent, columns):
-        tree = ttk.Treeview(parent, columns=[c[0] for c in columns], show="headings", height=6, selectmode="browse")
-        for key, title, width in columns:
-            tree.heading(key, text=title, anchor="w")
-            tree.column(key, width=width, anchor="w")
-        tree.tag_configure("up", foreground=GREEN)
-        tree.tag_configure("down", foreground=RED)
-        tree.pack(fill="both", expand=True)
-        return tree
+    def show_tab(self, key):
+        self.tab = key
+        for k, t in self.tab_labels.items():
+            t.config(fg=TEXT if k == key else FAINT)
+        self.shown = None
+        self.draw_table()
+
+    # ------------------------------------------------------------ tables
+
+    def fresh_body(self):
+        if self.body:
+            self.body.destroy()
+        self.live_cells = {}
+        self.body = tk.Frame(self.table, bg=CARD, padx=18, pady=12)
+        self.body.pack(fill="both", expand=True)
+        return self.body
+
+    def grid_header(self, titles):
+        body = self.fresh_body()
+        for c, (title, weight) in enumerate(titles):
+            body.columnconfigure(c, weight=weight)
+            label(body, title.upper(), 8, FAINT, "bold").grid(row=0, column=c, sticky="w", pady=(0, 6))
+        tk.Frame(body, bg=LINE, height=1).grid(row=1, column=0, columnspan=len(titles), sticky="ew")
+
+    def empty(self, text):
+        label(self.fresh_body(), text, 11, FAINT).pack(expand=True, pady=40)
+
+    def draw_table(self):
+        if self.tab == "open":
+            signature = ("open", [(t["id"], t["stop"]) for t in self.rows])
+            if signature == self.shown:
+                return
+            self.shown = signature
+            self.summary.config(text="")
+            if not self.rows:
+                return self.empty("No open trades.  Choose a pair, then Buy or Sell.")
+            self.grid_header([("Pair", 3), ("Side", 2), ("Units", 3), ("Entry", 3), ("Now", 3), ("Result", 3),
+                              ("Stop", 3), ("If stopped now", 3), ("", 2)])
+            for i, t in enumerate(self.rows):
+                row, p = 2 + i, t["prec"]
+                long = t["side"] == "long"
+
+                def cell(col, text, size=12, color=TEXT, weight="normal", mono=True):
+                    w = label(self.body, text, size, color, weight, mono=mono)
+                    w.grid(row=row, column=col, sticky="w", pady=11)
+                    return w
+                cell(0, t["instrument"].replace("_", " / "), weight="bold", mono=False)
+                cell(1, "LONG" if long else "SHORT", size=9, weight="bold", color=UP if long else DOWN, mono=False)
+                cell(2, "{:,.0f}".format(t["units"]), color=MUTE)
+                cell(3, "%.*f" % (p, t["entry"]), color=MUTE)
+                now = cell(4, "%.*f" % (p, t["now"]))
+                result = cell(5, "%+.2fR" % t["r"], weight="bold", color=UP if t["r"] > 0 else DOWN)
+                self.live_cells[t["id"]] = (now, result)
+                if t["stop"] is None:
+                    cell(6, "MISSING", color=AMBER, weight="bold")
+                    cell(7, "\u2014", color=MUTE)
+                else:
+                    cell(6, "%.*f" % (p, t["stop"]))
+                    cell(7, "%+.2fR" % t["worst"], color=UP if t["worst"] > 0 else MUTE)
+                Button(self.body, "Close", lambda t=t: self.close(t), 64, 28, fill=RAISED, hover=LINE,
+                       fg=TEXT, size=9, radius=7).grid(row=row, column=8, sticky="e")
+        else:
+            signature = ("journal", len(self.journal))
+            if signature == self.shown:
+                return
+            self.shown = signature
+            if not self.journal:
+                self.summary.config(text="")
+                return self.empty("No closed trades yet.  Every exit is recorded here in R.")
+            st = fx.stats(self.journal)
+            self.summary.config(text="%d trades   \u00b7   %.0f%% winners   \u00b7   %+.2fR total%s" % (
+                st["trades"], 100 * st["win_rate"], st["total"],
+                "   \u00b7   too few to judge yet" if st["trades"] < 30 else ""))
+            self.grid_header([("Closed", 3), ("Pair", 3), ("Side", 2), ("Result", 3), ("Profit / loss", 4), ("Held", 2)])
+            for i, x in enumerate(reversed(self.journal[-7:])):
+                r, long = fx.row_r(x), x["side"] == "long"
+                values = [(x["closed_at"][:10], MUTE, "normal", True),
+                          (x["instrument"].replace("_", " / "), TEXT, "bold", False),
+                          ("LONG" if long else "SHORT", UP if long else DOWN, "bold", False),
+                          ("%+.2fR" % r, UP if r > 0 else DOWN, "bold", True),
+                          ("%s %s" % (x["pl"], x["currency"]), TEXT, "normal", True),
+                          ("%sh" % x["hours_held"], MUTE, "normal", True)]
+                for c, (text, colour, weight, mono) in enumerate(values):
+                    label(self.body, text, 9 if c == 2 else 12, colour, weight, mono=mono).grid(
+                        row=2 + i, column=c, sticky="w", pady=7)
+
+    # ------------------------------------------------------------ sheets (in-window dialogs)
+
+    def sheet(self, title, lines, action=None, on_action=None, colour=BLUE, hover=BLUE, type_live=False, note=None):
+        """A dialog drawn inside the window. `lines` is a list of (caption, value)."""
+        self.dismiss()
+        frame = tk.Frame(self.page, bg=RAISED, highlightthickness=1, highlightbackground=FAINT)
+        frame.place(relx=0.5, rely=0.46, anchor="center")
+        self.sheet_frame = frame
+        inner = tk.Frame(frame, bg=RAISED, padx=28, pady=24)
+        inner.pack()
+        label(inner, title, 16, TEXT, "bold", wraplength=380, justify="left").pack(anchor="w")
+        if lines:
+            grid = tk.Frame(inner, bg=RAISED)
+            grid.pack(anchor="w", pady=(16, 0), fill="x")
+            for r, (caption, value) in enumerate(lines):
+                label(grid, caption, 11, MUTE).grid(row=r, column=0, sticky="w", pady=4, padx=(0, 36))
+                label(grid, value, 12, TEXT, mono=True).grid(row=r, column=1, sticky="e", pady=4)
+            grid.columnconfigure(1, weight=1)
+        if note:
+            label(inner, note, 10, MUTE, wraplength=380, justify="left").pack(anchor="w", pady=(14, 0))
+        typed = None
+        if type_live:
+            label(inner, "REAL MONEY.  Type LIVE to send.", 10, DOWN, "bold").pack(anchor="w", pady=(16, 4))
+            typed = tk.Entry(inner, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat", font=(MONO, 13),
+                             highlightthickness=1, highlightbackground=LINE, highlightcolor=RED)
+            typed.pack(fill="x", ipady=5)
+            typed.focus_set()
+        buttons = tk.Frame(inner, bg=RAISED)
+        buttons.pack(fill="x", pady=(22, 0))
+
+        def go():
+            if typed is not None and typed.get().strip() != "LIVE":
+                return
+            self.dismiss()
+            on_action()
+        if action:
+            Button(buttons, action, go, 150, 38, colour, hover, "white", 11).pack(side="right")
+            Button(buttons, "Cancel", self.dismiss, 92, 38, RAISED, LINE, MUTE, 11).pack(side="right", padx=8)
+        else:
+            Button(buttons, "OK", self.dismiss, 92, 38, LINE, FAINT, TEXT, 11).pack(side="right")
+
+    def dismiss(self):
+        if self.sheet_frame:
+            self.sheet_frame.destroy()
+            self.sheet_frame = None
 
     # ------------------------------------------------------------ plumbing
 
@@ -130,32 +361,33 @@ class App:
                     done(result)
                 elif quiet:
                     self.busy = False
-                    self.status.config(text="Can't reach OANDA: %s" % error, foreground=RED)
+                    self.status.config(text="Can't reach OANDA: %s" % error, fg=DOWN)
                 else:
                     self.enable(True)
-                    messagebox.showerror("Hermes FX", str(error))
+                    self.sheet("That didn't go through", [], note=str(error)[:1].upper() + str(error)[1:] + ".")
         except queue.Empty:
             pass
         self.root.after(100, self.pump)
 
     def enable(self, on):
-        for b in (self.buy, self.sell):
-            b.config(state="normal" if on else "disabled")
+        self.buy.set_enabled(on)
+        self.sell.set_enabled(on)
 
     # ------------------------------------------------------------ account
 
     def connect(self):
         try:
             self.cfg = fx.Settings()
-        except fx.FxError:
-            self.status.config(text="Add your OANDA token and account id in Settings.", foreground=RED)
+        except fx.FxError as e:
+            self.status.config(text=str(e) if "risk_percent" in str(e) else
+                               "Add your OANDA token and account id in Settings.", fg=DOWN)
             self.root.after(300, self.settings)
             return
         self.api = fx.Oanda(self.cfg.token, self.cfg.account, self.cfg.live)
         live = self.cfg.live
-        self.mode.config(text="LIVE - REAL MONEY" if live else "PRACTICE",
-                         bg=RED if live else "#ddf4ff", fg="white" if live else "#0969da")
-        self.risk.config(text="Each trade risks %g%% of the account, first stop at %gx ATR"
+        self.mode.config(text="LIVE  \u00b7  REAL MONEY" if live else "PRACTICE",
+                         bg=RED if live else "#16263f", fg="white" if live else "#7fb0ff")
+        self.risk.config(text="risks %g%% of the account\nstop at %g\u00d7 ATR, no take-profit"
                          % (self.cfg.risk_percent, self.cfg.start_mult))
         self.follow()
         if not self.started:              # the loops start once, even if settings are saved again
@@ -164,31 +396,32 @@ class App:
             self.paint()
 
     def settings(self):
-        win = tk.Toplevel(self.root)
+        win = tk.Toplevel(self.root, bg=CARD)
         win.title("Settings")
         win.transient(self.root)
-        box = ttk.Frame(win, padding=18)
+        box = tk.Frame(win, bg=CARD, padx=26, pady=22)
         box.pack()
-        ttk.Label(box, text="OANDA API token").grid(row=0, column=0, sticky="w")
-        token = ttk.Entry(box, width=52, show="*")
-        token.grid(row=1, column=0, pady=(2, 10))
-        ttk.Label(box, text="Account id  (like 101-001-1234567-001)").grid(row=2, column=0, sticky="w")
-        account = ttk.Entry(box, width=52)
-        account.grid(row=3, column=0, pady=(2, 10))
+        label(box, "Connection", 16, TEXT, "bold").pack(anchor="w", pady=(0, 14))
+        fields = {}
+        for key, caption, hidden in (("token", "OANDA API TOKEN", True), ("account", "ACCOUNT ID", False)):
+            label(box, caption, 8, FAINT, "bold").pack(anchor="w")
+            e = tk.Entry(box, width=46, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat", font=(MONO, 11),
+                         show="\u2022" if hidden else "", highlightthickness=1, highlightbackground=LINE,
+                         highlightcolor=BLUE)
+            e.pack(anchor="w", pady=(5, 14), ipady=6)
+            fields[key] = e
         if self.cfg:
-            token.insert(0, self.cfg.token)
-            account.insert(0, self.cfg.account)
-        ttk.Label(box, foreground=GREY, justify="left", text=(
-            "Saved on this computer only, in:\n%s\n\nRisk settings and the live-trading switch are in the same file."
-            % fx.CONFIG)).grid(row=4, column=0, sticky="w")
+            fields["token"].insert(0, self.cfg.token)
+            fields["account"].insert(0, self.cfg.account)
+        label(box, "Saved on this computer only:\n%s\n\nRisk limits and the live-trading switch are in the same file."
+              % fx.CONFIG, 9, MUTE, justify="left").pack(anchor="w")
 
         def save():
-            if not token.get().strip() or not account.get().strip():
-                return
-            fx.save_credentials(token.get(), account.get())
-            win.destroy()
-            self.connect()
-        ttk.Button(box, text="Save", command=save).grid(row=5, column=0, sticky="e", pady=(12, 0))
+            if fields["token"].get().strip() and fields["account"].get().strip():
+                fx.save_credentials(fields["token"].get(), fields["account"].get())
+                win.destroy()
+                self.connect()
+        Button(box, "Save", save, 100, 36, BLUE, "#6aa1ff", "white", 11).pack(anchor="e", pady=(16, 0))
 
     # ------------------------------------------------------------ live prices
 
@@ -227,23 +460,25 @@ class App:
             name = fx.normalise(self.pair.get())
         except fx.FxError:
             name = None
-        live = time.time() - self.last_beat < 15
-        if name in self.prices and live:
+        fresh = time.time() - self.last_beat < 15
+        if name in self.prices and fresh:
             bid, ask = self.prices[name]
             pip = 10.0 ** -(len(bid.partition(".")[2]) - 1)
-            self.quote.config(text="%s / %s" % (bid, ask))
-            self.spread.config(text="spread %.1f pips" % ((float(ask) - float(bid)) / pip))
-        else:
-            self.quote.config(text="")
-            self.spread.config(text="connecting to live prices..." if name else "")
+            self.sell.set_sub(bid)
+            self.buy.set_sub(ask)
+            self.spread.config(text="%.1f pips" % ((float(ask) - float(bid)) / pip), fg=TEXT)
+        else:                             # never leave a stale number looking current
+            self.sell.set_sub("\u2014")
+            self.buy.set_sub("\u2014")
+            self.spread.config(text="connecting\u2026" if name else "\u2014", fg=MUTE)
         for t in self.rows:
-            if t["instrument"] in self.prices and self.trades.exists(t["id"]):
+            cells = self.live_cells.get(t["id"])
+            if cells and fresh and t["instrument"] in self.prices:
                 bid, ask = self.prices[t["instrument"]]
                 now = bid if t["side"] == "long" else ask
                 r = fx.r_multiple(t["side"], t["entry"], t["initial_stop"], float(now))
-                self.trades.set(t["id"], "now", now)
-                self.trades.set(t["id"], "r", "%+.2fR" % r)
-                self.trades.item(t["id"], tags=("up" if r > 0 else "down",))
+                cells[0].config(text=now)
+                cells[1].config(text="%+.2fR" % r, fg=UP if r > 0 else DOWN)
         self.root.after(100, self.paint)
 
     # ------------------------------------------------------------ refresh
@@ -264,44 +499,40 @@ class App:
         return fx.snapshot(self.api, self.cfg), fx.journal_rows(), other
 
     def show(self, data):
-        snap, journal, other = data
+        snap, self.journal, other = data
         self.busy = False
         self.rows = snap["rows"]
         self.follow()
-        self.nav.config(text="{:,.2f} {}".format(snap["nav"], snap["currency"]))
-        self.watch.config(text="Stops are being trailed by the background watcher - you can close this window."
-                          if other else "Stops are being trailed while this window is open.")
-        if sys.platform == "darwin":
-            self.forever.config(text="Stop running 24/7" if fx.watcher_installed() else "Keep running 24/7")
+        cfg = self.cfg
+
+        self.tile_value["nav"].config(text="{:,.2f}".format(snap["nav"]))
+        self.tile_note["nav"].config(text=snap["currency"])
+        at_risk = sum(-t["worst"] * t["risk_amount"] for t in self.rows if t["worst"] is not None and t["worst"] < 0)
+        pct = 100 * at_risk / snap["nav"] if snap["nav"] else 0
+        self.tile_value["risk"].config(text="%.2f%%" % pct,
+                                       fg=AMBER if pct > cfg.max_open_risk - cfg.risk_percent else TEXT)
+        self.tile_note["risk"].config(text="limit %g%%" % cfg.max_open_risk)
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        day = sum(fx.row_r(x) for x in self.journal if x["closed_at"][:10] == today)
+        self.tile_value["today"].config(text="%+.2fR" % day, fg=UP if day > 0 else DOWN if day < 0 else TEXT)
+        self.tile_note["today"].config(text="trading stops at \u2212%gR" % cfg.max_daily_loss_r)
+        if self.journal:
+            st = fx.stats(self.journal)
+            self.tile_value["edge"].config(text="%+.2fR" % st["expectancy"], fg=UP if st["expectancy"] > 0 else DOWN)
+            self.tile_note["edge"].config(text="per trade, over %d" % st["trades"])
         else:
-            self.forever.config(state="disabled")
-        self.status.config(text="Prices are live. Account and stops updated %s" % time.strftime("%H:%M:%S"),
-                           foreground=GREY)
+            self.tile_value["edge"].config(text="\u2014", fg=TEXT)
+            self.tile_note["edge"].config(text="no closed trades yet")
 
-        chosen = self.trades.selection()
-        self.trades.delete(*self.trades.get_children())
-        for t in snap["rows"]:
-            p = t["prec"]
-            self.trades.insert("", "end", iid=t["id"], tags=("up" if t["r"] > 0 else "down",), values=(
-                t["instrument"], t["side"], "{:,.0f}".format(t["units"]), "%.*f" % (p, t["entry"]),
-                "%.*f" % (p, t["now"]), "%+.2fR" % t["r"],
-                "%.*f" % (p, t["stop"]) if t["stop"] else "MISSING",
-                "%+.2fR" % t["worst"] if t["worst"] is not None else "-"))
-        if chosen and self.trades.exists(chosen[0]):
-            self.trades.selection_set(chosen[0])
-
-        self.journal.delete(*self.journal.get_children())
-        for x in reversed(journal[-200:]):
-            r = fx.row_r(x)
-            self.journal.insert("", "end", tags=("up" if r > 0 else "down",), values=(
-                x["closed_at"][:10], x["instrument"], x["side"], "%+.2fR" % r,
-                "%s %s" % (x["pl"], x["currency"]), "%sh" % x["hours_held"]))
-        if journal:
-            st = fx.stats(journal)
-            self.summary.config(foreground="black", text=(
-                "%d trades    %.0f%% winners    %+.2fR per trade    %+.2fR total%s" % (
-                    st["trades"], 100 * st["win_rate"], st["expectancy"], st["total"],
-                    "    (too few to judge - aim for 30+)" if st["trades"] < 30 else "")))
+        self.dot.config(fg=UP)
+        self.watch.config(text="Trailing in the background" if other else "Trailing while this window is open")
+        if sys.platform == "darwin":
+            self.forever.set_text("Stop 24/7" if fx.watcher_installed() else "Run 24/7")
+        else:
+            self.forever.set_enabled(False)
+        self.status.config(text="Prices live from OANDA   \u00b7   account and stops checked %s" % time.strftime("%H:%M:%S"),
+                           fg=FAINT)
+        self.draw_table()
 
     # ------------------------------------------------------------ actions
 
@@ -314,57 +545,53 @@ class App:
 
     def confirm(self, p):
         self.enable(True)
-        text = ("%s %s %s\n\nEntry    about %.*f\nStop     %.*f   (%.*f away)\nRisk     %.2f %s   (%.2f%% of the account)"
-                "\n\nThe stop is placed at OANDA with the order." % (
-                    "Buy" if p["side"] == "long" else "Sell", "{:,}".format(int(float(p["units"]))), p["name"],
-                    p["prec"], p["entry"], p["prec"], p["stop"], p["prec"], p["distance"],
-                    p["risk"], p["currency"], p["risk_percent"]))
+        buy = p["side"] == "long"
+        note = "The stop is placed at OANDA together with the order."
         if p["reduced"]:
-            text += "\n\nSize reduced to stay within the margin limit."
+            note = "Size reduced to stay within the margin limit.  " + note
         if self.cfg.live:
-            typed = simpledialog.askstring("REAL MONEY", text + "\n\nREAL MONEY, account %s.\nType LIVE to send this order."
-                                           % self.cfg.account, parent=self.root)
-            if (typed or "").strip() != "LIVE":
-                return
-        elif not messagebox.askokcancel("Send this practice order?", text, parent=self.root):
-            return
-        self.enable(False)
-        self.background(lambda: fx.send_trade(self.api, p), self.sent)
+            note += "  Account %s." % self.cfg.account
+
+        def send():
+            self.enable(False)
+            self.background(lambda: fx.send_trade(self.api, p), self.sent)
+        self.sheet("%s %s %s" % ("Buy" if buy else "Sell", "{:,}".format(int(float(p["units"]))),
+                                 p["name"].replace("_", " / ")),
+                   [("Entry, about", "%.*f" % (p["prec"], p["entry"])),
+                    ("Stop", "%.*f" % (p["prec"], p["stop"])),
+                    ("Distance to stop", "%.*f" % (p["prec"], p["distance"])),
+                    ("At risk", "%.2f %s  (%.2f%%)" % (p["risk"], p["currency"], p["risk_percent"]))],
+                   action="Send live order" if self.cfg.live else "Send order", on_action=send,
+                   colour=GREEN if buy else RED, hover=GREEN_HI if buy else RED_HI,
+                   type_live=self.cfg.live, note=note)
 
     def sent(self, result):
         self.enable(True)
-        self.status.config(text="Filled at %s - stop is live at the broker." % result[1], foreground=GREEN)
+        self.status.config(text="Filled at %s. The stop is live at OANDA." % result[1], fg=UP)
         self.last_tick = 0.0
 
-    def close(self):
-        chosen = self.trades.selection()
-        if not chosen:
-            return messagebox.showinfo("Hermes FX", "Select a trade in the list first.")
-        tid = chosen[0]
-        pair = self.trades.set(tid, "pair")
-        if not messagebox.askyesno("Close trade", "Close the %s trade now at market?" % pair, parent=self.root):
-            return
+    def close(self, t):
+        name = t["instrument"].replace("_", " / ")
 
         def work():
-            self.api.close_trade(tid)
+            self.api.close_trade(t["id"])
             fx.tick(self.api, self.cfg, say=lambda m: None)   # journal it straight away
-        self.background(work, lambda _: self.status.config(text="%s closed." % pair, foreground=GREY))
+        self.sheet("Close %s now?" % name, [("Result at last check", "%+.2fR" % t["r"])],
+                   action="Close at market", colour=RED, hover=RED_HI,
+                   note="This exits the whole trade at the current price.",
+                   on_action=lambda: self.background(work, lambda _: self.status.config(text="%s closed." % name, fg=MUTE)))
 
     def toggle_forever(self):
         try:
             fx.cmd_install(remove=fx.watcher_installed())
         except Exception as e:
-            messagebox.showerror("Hermes FX", str(e))
+            self.sheet("Couldn't change the background watcher", [], note=str(e))
 
 
 def main():
     if "run" in sys.argv[1:]:          # the built app doubles as the background watcher
         return fx.main(["run"])
     root = tk.Tk()
-    try:
-        ttk.Style().theme_use("aqua" if sys.platform == "darwin" else "clam")
-    except tk.TclError:
-        pass
     App(root)
     root.mainloop()
 

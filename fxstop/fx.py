@@ -570,6 +570,7 @@ def snapshot(api, cfg):
         stop = float(order["price"]) if order else None
         rows.append({"id": tid, "instrument": s["instrument"], "side": s["side"], "units": abs(s["units"]),
                      "entry": s["entry"], "now": now, "stop": stop, "initial_stop": s["initial_stop"],
+                     "risk_amount": s.get("risk_amount", 0.0),
                      "prec": api.instrument(s["instrument"])["displayPrecision"],
                      "r": r_multiple(s["side"], s["entry"], s["initial_stop"], now),
                      "worst": r_multiple(s["side"], s["entry"], s["initial_stop"], stop) if stop else None})
