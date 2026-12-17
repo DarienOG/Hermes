@@ -87,6 +87,97 @@ def card(parent, **pack):
     return frame
 
 
+def guide(cfg):
+    """The Guide tab's text as (style, text) pairs, using the current settings."""
+    risk = cfg.risk_percent if cfg else 1.0
+    start = cfg.start_mult if cfg else 3.0
+    tight = cfg.min_mult if cfg else 1.0
+    per_r = cfg.tighten_per_r if cfg else 0.5
+    frame = cfg.timeframe if cfg else "H1"
+    period = cfg.atr_period if cfg else 14
+    open_cap = cfg.max_open_risk if cfg else 3.0
+    day_cap = cfg.max_daily_loss_r if cfg else 3.0
+    full_at = (start - tight) / per_r if per_r else 0
+    return [
+        ("section", "THE BASICS"),
+        ("term", "Pair"),
+        ("body", "Two currencies priced against each other. EUR / USD at 1.0730 means one euro costs 1.0730 dollars. "
+                 "The first currency is what you buy or sell; the second is what the price, and your profit, is counted in."),
+        ("term", "Long and short"),
+        ("body", "Long (Buy) makes money when the price rises. Short (Sell) makes money when it falls."),
+        ("term", "Pip"),
+        ("body", "The standard unit of price movement: the fourth decimal place for most pairs, the second for yen pairs."),
+        ("example", "EUR / USD  1.0730 -> 1.0731 is 1 pip        USD / JPY  161.50 -> 161.51 is 1 pip"),
+        ("term", "Bid, ask and spread"),
+        ("body", "There are always two prices. You sell at the bid (the lower one) and buy at the ask (the higher one). "
+                 "The gap is the spread: the broker's fee, paid the moment you enter. That is why a new trade starts slightly negative."),
+        ("example", "Sell 1.07303   Buy 1.07317   ->   spread 1.4 pips"),
+        ("term", "Units"),
+        ("body", "The size of the trade, in the first currency. 10,000 units of EUR / USD is 10,000 euros' worth, "
+                 "and each pip is then worth about 1 dollar. You never choose this: the app works it out from your risk."),
+
+        ("section", "RISK"),
+        ("term", "Stop (stop loss)"),
+        ("body", "A standing order at OANDA to close the trade if price reaches a set level. It lives at the broker, "
+                 "so it still works if this computer is off."),
+        ("term", "R"),
+        ("body", "The amount you risked on a trade: the distance from entry to the first stop. Every result is measured "
+                 "in it, so trades of any size compare directly. Losing the full stop is -1R. Making three times your risk is +3R."),
+        ("example", "Risk 10 dollars.   Stopped out: -1R (-10).   Exit at +2.5R: +25."),
+        ("term", "Risk per trade"),
+        ("body", "Every trade is sized so that hitting the first stop costs %g%% of the account value. "
+                 "A wider stop means fewer units, not a bigger loss." % risk),
+        ("term", "ATR (average true range)"),
+        ("body", "How far price typically moves in one candle, averaged over the last %d. It measures current volatility. "
+                 "The app uses %s candles. A calm market has a small ATR, a wild one a large ATR, "
+                 "so stops are placed relative to what is normal right now." % (period, frame)),
+        ("example", "ATR 10 pips  ->  first stop %g x ATR = %g pips from entry" % (start, start * 10)),
+
+        ("section", "THE TRAILING STOP"),
+        ("term", "How the stop moves"),
+        ("body", "The stop hangs a set number of ATRs behind the best price reached since entry, and only ever moves in "
+                 "your favour. It starts %g ATRs back so normal noise doesn't knock you out. For each R of profit the gap "
+                 "shrinks by %g ATR, down to %g ATR once the trade has reached +%gR." % (start, per_r, tight, full_at)),
+        ("term", "No take-profit"),
+        ("body", "There is no target price. A winner runs until the trailing stop catches it. "
+                 "Expect many small losses and scratches, and a few large wins that pay for them."),
+        ("term", "Gap and slippage"),
+        ("body", "A stop is not a guaranteed price. If the market jumps past it, over a weekend or on news, the trade "
+                 "closes at the next available price, which can be worse. Slippage is that difference. "
+                 "A loss can therefore be larger than 1R."),
+
+        ("section", "THIS SCREEN"),
+        ("term", "Account value"),
+        ("body", "Your balance plus the running profit or loss of open trades."),
+        ("term", "Open risk"),
+        ("body", "What you would lose if every open trade hit its stop right now, as a share of the account. "
+                 "New trades are refused once this would pass %g%%. A trade whose stop is beyond its entry no longer counts." % open_cap),
+        ("term", "Today"),
+        ("body", "The total of today's closed trades in R. After a loss of %gR the app takes no new trades until "
+                 "midnight UTC." % day_cap),
+        ("term", "Expectancy"),
+        ("body", "Your average result per closed trade, in R. This is the number that says whether you have an edge. "
+                 "Above zero means the wins outweigh the losses. It means little before about 30 trades."),
+        ("example", "10 trades:  7 x -1R  and  3 x +4R   ->   +5R total   ->   +0.5R per trade"),
+        ("term", "Result"),
+        ("body", "Where an open trade stands at the current price, in R."),
+        ("term", "If stopped now"),
+        ("body", "The result you are left with if the stop is hit at its current level. It starts at -1R and climbs "
+                 "as the stop trails. Once it is positive, the trade can no longer lose, gaps aside."),
+
+        ("section", "COSTS AND LIMITS"),
+        ("term", "Margin"),
+        ("body", "The deposit OANDA holds while a trade is open, a small percentage of its size. If a trade would use "
+                 "too much of your free margin, the app makes it smaller and tells you."),
+        ("term", "Financing"),
+        ("body", "Interest charged or paid for holding a trade past 5 pm New York. Small per day, but it adds up on "
+                 "long holds. The journal's results include it."),
+        ("term", "Practice and live"),
+        ("body", "Practice uses OANDA's demo money. Live trading has to be switched on in the settings file, "
+                 "and every live order then asks you to type LIVE."),
+    ]
+
+
 class App:
     def __init__(self, root):
         self.root, self.results = root, queue.Queue()
@@ -196,7 +287,7 @@ class App:
         tabs = tk.Frame(page, bg=BG)
         tabs.pack(fill="x", pady=(20, 8))
         self.tab_labels = {}
-        for key, title in (("open", "Open trades"), ("journal", "Journal")):
+        for key, title in (("open", "Open trades"), ("journal", "Journal"), ("guide", "Guide")):
             t = label(tabs, title, 12, MUTE, "bold", cursor="hand2")
             t.pack(side="left", padx=(0, 22))
             t.bind("<Button-1>", lambda e, k=key: self.show_tab(k))
@@ -237,8 +328,35 @@ class App:
     def empty(self, text):
         label(self.fresh_body(), text, 11, FAINT).pack(expand=True, pady=40)
 
+    def draw_guide(self):
+        """The Guide tab: what every word and number in the app means."""
+        body = self.fresh_body()
+        body.config(padx=0, pady=0)
+        st = ttk.Style()
+        st.configure("Guide.Vertical.TScrollbar", background=LINE, troughcolor=CARD, bordercolor=CARD,
+                     arrowcolor=CARD, lightcolor=LINE, darkcolor=LINE, gripcount=0, width=8)
+        st.map("Guide.Vertical.TScrollbar", background=[("active", FAINT)])
+        bar = ttk.Scrollbar(body, orient="vertical", style="Guide.Vertical.TScrollbar")
+        bar.pack(side="right", fill="y", pady=6, padx=(0, 4))
+        text = tk.Text(body, bg=CARD, fg="#c3cad8", bd=0, highlightthickness=0, wrap="word", padx=22, pady=14,
+                       font=(SANS, 11), spacing1=2, spacing3=3, cursor="arrow", yscrollcommand=bar.set)
+        text.pack(side="left", fill="both", expand=True)
+        bar.config(command=text.yview)
+        text.tag_configure("section", font=(SANS, 8, "bold"), foreground=BLUE, spacing1=14, spacing3=8)
+        text.tag_configure("term", font=(SANS, 12, "bold"), foreground=TEXT, spacing1=10)
+        text.tag_configure("body", rmargin=150)
+        text.tag_configure("example", font=(MONO, 10), foreground=MUTE, rmargin=150, spacing3=4)
+        for kind, content in guide(self.cfg):
+            text.insert("end", content + "\n", kind)
+        text.config(state="disabled")
+
     def draw_table(self):
-        if self.tab == "open":
+        if self.tab == "guide":
+            if self.shown != ("guide",):
+                self.shown = ("guide",)
+                self.summary.config(text="")
+                self.draw_guide()
+        elif self.tab == "open":
             signature = ("open", [(t["id"], t["stop"]) for t in self.rows])
             if signature == self.shown:
                 return
