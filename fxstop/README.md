@@ -9,6 +9,24 @@ It does not pick trades.
 
 One file, standard library only, Python 3.8+.
 
+## The app (no commands)
+
+`fx_app.py` is a window over the same engine: pick a pair, press Buy or Sell,
+check the plan, confirm. It lists open trades with their stops, has a Close
+button and a Journal tab, and takes your token in a Settings dialog.
+
+```bash
+python3 fx_app.py        # run it directly
+./build_app.sh           # or, on the Mac, build a double-clickable "Hermes FX.app"
+```
+
+The build needs Python from python.org (Apple's bundled Python has an outdated
+window toolkit). The built app keeps its settings and journal in
+`~/Library/Application Support/fxstop`.
+
+While the window is open it trails the stops itself. Press **Keep running 24/7**
+and a background watcher takes over, so the window can be closed.
+
 ## Setup
 
 ```bash

@@ -26,10 +26,17 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+try:
+    import fcntl
+except ImportError:                          # Windows
+    fcntl = None
 from datetime import datetime, timezone
 from pathlib import Path
 
-HOME = Path(os.environ.get("FX_HOME") or Path(__file__).resolve().parent)
+FROZEN = getattr(sys, "frozen", False)       # True inside the built .app
+HOME = Path(os.environ.get("FX_HOME") or (
+    Path.home() / "Library/Application Support/fxstop" if FROZEN else Path(__file__).resolve().parent))
+HOME.mkdir(parents=True, exist_ok=True)
 CONFIG, STATE, JOURNAL, HEARTBEAT = (HOME / n for n in ("config.ini", "state.json", "journal.csv", "heartbeat"))
 LABEL = "com.fxstop.watcher"
 JOURNAL_FIELDS = ["closed_at", "trade_id", "instrument", "side", "units", "entry",
@@ -104,6 +111,17 @@ class Settings:
         if not self.token or not self.account:
             raise FxError("No credentials. Copy config.example.ini to %s and fill in "
                           "your OANDA token and account id." % path)
+
+
+def save_credentials(token, account, path=CONFIG):
+    cp = configparser.ConfigParser()
+    cp.read(path)
+    if not cp.has_section("oanda"):
+        cp["oanda"] = {"live": "false"}
+    cp["oanda"]["token"], cp["oanda"]["account_id"] = token.strip(), account.strip()
+    with open(path, "w") as f:
+        cp.write(f)
+    os.chmod(path, 0o600)
 
 
 # ---------------------------------------------------------------- broker
@@ -197,6 +215,17 @@ def save_state(state):
     tmp.replace(STATE)
 
 
+def update_state(change):
+    """Load, change and save the state under a lock, so the watcher, the app
+    and the command line can't overwrite each other's trades."""
+    with open(str(HOME / "state.lock"), "w") as lock:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load_state()
+        change(state)
+        save_state(state)
+
+
 def journal_close(s, trade_id, closed):
     """Append a closed trade to the journal. Returns its R."""
     exit_price = float(closed["averageClosePrice"])
@@ -250,7 +279,8 @@ def normalise(pair):
 
 # ---------------------------------------------------------------- commands
 
-def open_trade(api, cfg, side, pair, dry=False, confirm=input):
+def plan_trade(api, cfg, side, pair):
+    """Work out size and stop for a new trade. Sends nothing."""
     name = normalise(pair)
     d = 1 if side == "long" else -1
     meta = api.instrument(name)
@@ -260,8 +290,6 @@ def open_trade(api, cfg, side, pair, dry=False, confirm=input):
     candles = [(h, l, c) for _, h, l, c, done in api.candles(name, cfg.timeframe) if done]
     vol = atr(candles, cfg.atr_period)
     bid, ask, tradeable, conv = api.price(name, cur)
-    if not tradeable and not dry:
-        raise FxError("%s is not tradeable right now (market closed?)" % name)
 
     entry = ask if side == "long" else bid          # exits happen on the other side,
     distance = cfg.start_mult * vol                 # so the spread is inside the risk
@@ -269,39 +297,51 @@ def open_trade(api, cfg, side, pair, dry=False, confirm=input):
     units = position_size(nav, cfg.risk_percent, abs(entry - stop), conv, meta.get("tradeUnitsPrecision", 0))
     if units < float(meta.get("minimumTradeSize", 1)):
         raise FxError("account too small for the minimum %s trade at this risk" % name)
-    units_txt = ("%f" % units).rstrip("0").rstrip(".")
-    risk_amt = units * abs(entry - stop) * conv
+    return {"name": name, "side": side, "units": ("%f" % units).rstrip("0").rstrip("."),
+            "entry": entry, "stop": stop, "prec": prec, "distance": distance, "tradeable": tradeable,
+            "risk": units * abs(entry - stop) * conv, "currency": cur, "nav": nav}
 
-    print()
-    print("  %s  %s %s   %s" % (bold(name), side, units_txt, banner(cfg)))
-    print("  entry  ~%.*f" % (prec, entry))
-    print("  stop    %.*f   %s" % (prec, stop, dim("%.1fx ATR(%d, %s) = %.*f away"
-                                                  % (cfg.start_mult, cfg.atr_period, cfg.timeframe, prec, distance))))
-    print("  risk    %.2f %s   %s" % (risk_amt, cur, dim("%.2f%% of %.2f" % (cfg.risk_percent, nav))))
-    if dry:
-        print(dim("\n  dry run - nothing sent\n"))
-        return None
-    if cfg.live and confirm("\n  REAL MONEY. Type LIVE to send: ").strip() != "LIVE":
-        raise FxError("cancelled")
 
-    resp = api.market_order(name, ("-" if d < 0 else "") + units_txt, "%.*f" % (prec, stop))
+def send_trade(api, plan):
+    """Send the market order with its stop attached. Returns (trade id, fill price)."""
+    if not plan["tradeable"]:
+        raise FxError("%s is not tradeable right now (market closed?)" % plan["name"])
+    prec = plan["prec"]
+    resp = api.market_order(plan["name"], ("-" if plan["side"] == "short" else "") + plan["units"],
+                            "%.*f" % (prec, plan["stop"]))
     opened = (resp.get("orderFillTransaction") or {}).get("tradeOpened")
     if not opened:
         cancel = resp.get("orderCancelTransaction") or resp.get("orderRejectTransaction") or {}
         raise FxError("order not opened: %s" % (cancel.get("reason") or cancel.get("rejectReason")
                       or "it reduced an existing opposite position instead"))
     fill = float(opened["price"])
-    state = load_state()
-    state[opened["tradeID"]] = {
-        "instrument": name, "side": side, "units": float(opened["units"]), "entry": fill,
-        "initial_stop": stop, "peak": fill, "currency": cur,
-        "opened": resp["orderFillTransaction"]["time"]}
-    save_state(state)
+    record = {"instrument": plan["name"], "side": plan["side"], "units": float(opened["units"]),
+              "entry": fill, "initial_stop": plan["stop"], "peak": fill, "currency": plan["currency"],
+              "opened": resp["orderFillTransaction"]["time"]}
+    update_state(lambda state: state.__setitem__(opened["tradeID"], record))
+    return opened["tradeID"], fill
+
+
+def open_trade(api, cfg, side, pair, dry=False, confirm=input):
+    p = plan_trade(api, cfg, side, pair)
+    prec = p["prec"]
+    print()
+    print("  %s  %s %s   %s" % (bold(p["name"]), side, p["units"], banner(cfg)))
+    print("  entry  ~%.*f" % (prec, p["entry"]))
+    print("  stop    %.*f   %s" % (prec, p["stop"], dim("%.1fx ATR(%d, %s) = %.*f away" % (
+        cfg.start_mult, cfg.atr_period, cfg.timeframe, prec, p["distance"]))))
+    print("  risk    %.2f %s   %s" % (p["risk"], p["currency"], dim("%.2f%% of %.2f" % (cfg.risk_percent, p["nav"]))))
+    if dry:
+        print(dim("\n  dry run - nothing sent\n"))
+        return None
+    if cfg.live and confirm("\n  REAL MONEY. Type LIVE to send: ").strip() != "LIVE":
+        raise FxError("cancelled")
+    tid, fill = send_trade(api, p)
     print("\n  %s filled at %.*f - stop is live at the broker.\n" % (paint("OK", "32"), prec, fill))
     beat = heartbeat_age()
     if beat is None or beat > 3 * cfg.interval:
         print(dim("  note: the watcher isn't running, so the stop won't trail. Start it with `fx run`.\n"))
-    return opened["tradeID"]
+    return tid
 
 
 def tick(api, cfg, say=log):
@@ -309,24 +349,36 @@ def tick(api, cfg, say=log):
     state = load_state()
     if state:
         live = api.open_trades()
-        cur = None
-        for tid in list(state):
-            s = state[tid]
+        cur, peaks = None, {}
+        for tid, s in state.items():
             try:
                 if tid not in live:
                     closed = api.trade(tid)
-                    if closed["state"] == "OPEN":
-                        continue
-                    r = journal_close(s, tid, closed)
-                    say("%s %s closed at %s  %+.2fR" % (s["instrument"], s["side"], closed["averageClosePrice"], r))
-                    del state[tid]
+                    if closed["state"] != "OPEN":
+                        finish(tid, closed, say)
                     continue
                 cur = cur or api.summary()["currency"]
                 trail_one(api, cfg, tid, s, live[tid], cur, say)
+                peaks[tid] = s["peak"]
             except FxError as e:
                 say("%s: %s" % (s["instrument"], e))
-        save_state(state)
-    HEARTBEAT.write_text(str(time.time()))
+
+        def remember(fresh):
+            for tid, peak in peaks.items():
+                if tid in fresh:
+                    fresh[tid]["peak"] = peak
+        update_state(remember)
+    HEARTBEAT.write_text("%s %s" % (time.time(), os.getpid()))
+
+
+def finish(tid, closed, say):
+    """Move a closed trade from the state to the journal - once, whoever sees it first."""
+    def move(fresh):
+        s = fresh.pop(tid, None)
+        if s:
+            r = journal_close(s, tid, closed)
+            say("%s %s closed at %s  %+.2fR" % (s["instrument"], s["side"], closed["averageClosePrice"], r))
+    update_state(move)
 
 
 def trail_one(api, cfg, tid, s, broker_trade, cur, say):
@@ -361,11 +413,17 @@ def trail_one(api, cfg, tid, s, broker_trade, cur, say):
         name, side, "%.*f" % (prec, current) if order else "MISSING", prec, target, locked))
 
 
-def heartbeat_age():
+def heartbeat():
+    """(seconds since the last watcher pass, pid of that watcher) or (None, None)."""
     try:
-        return time.time() - float(HEARTBEAT.read_text())
-    except (OSError, ValueError):
-        return None
+        parts = HEARTBEAT.read_text().split()
+        return time.time() - float(parts[0]), int(parts[1]) if len(parts) > 1 else None
+    except (OSError, ValueError, IndexError):
+        return None, None
+
+
+def heartbeat_age():
+    return heartbeat()[0]
 
 
 def cmd_run(api, cfg):
@@ -382,31 +440,45 @@ def cmd_run(api, cfg):
         time.sleep(max(1.0, cfg.interval - (time.time() - started)))
 
 
-def cmd_status(api, cfg):
+def snapshot(api, cfg):
+    """Everything the status view shows, as plain data."""
     acct = api.summary()
-    age = heartbeat_age()
-    watcher = (paint("watching", "32") + dim(" (%ds ago)" % age) if age is not None and age < 3 * cfg.interval
-               else paint("watcher not running", "33"))
-    print("\n  %s   NAV %s %s   %s\n" % (banner(cfg), "{:,.2f}".format(float(acct["NAV"])), acct["currency"], watcher))
     state, live = load_state(), api.open_trades()
-    rows = [(tid, s) for tid, s in state.items() if tid in live]
-    if not rows:
-        print(dim("  no open trades\n"))
-        return
-    for tid, s in rows:
-        prec = api.instrument(s["instrument"])["displayPrecision"]
+    rows = []
+    for tid, s in state.items():
+        if tid not in live:
+            continue
         bid, ask, _, _ = api.price(s["instrument"], acct["currency"])
         now = bid if s["side"] == "long" else ask
         order = live[tid].get("stopLossOrder")
         stop = float(order["price"]) if order else None
+        rows.append({"id": tid, "instrument": s["instrument"], "side": s["side"], "units": abs(s["units"]),
+                     "entry": s["entry"], "now": now, "stop": stop,
+                     "prec": api.instrument(s["instrument"])["displayPrecision"],
+                     "r": r_multiple(s["side"], s["entry"], s["initial_stop"], now),
+                     "worst": r_multiple(s["side"], s["entry"], s["initial_stop"], stop) if stop else None})
+    age = heartbeat_age()
+    return {"nav": float(acct["NAV"]), "currency": acct["currency"], "rows": rows, "age": age,
+            "watching": age is not None and age < 3 * cfg.interval}
+
+
+def cmd_status(api, cfg):
+    snap = snapshot(api, cfg)
+    watcher = (paint("watching", "32") + dim(" (%ds ago)" % snap["age"]) if snap["watching"]
+               else paint("watcher not running", "33"))
+    print("\n  %s   NAV %s %s   %s\n" % (banner(cfg), "{:,.2f}".format(snap["nav"]), snap["currency"], watcher))
+    if not snap["rows"]:
+        print(dim("  no open trades\n"))
+        return
+    for t in snap["rows"]:
+        prec = t["prec"]
         print("  %s  %-5s %10s   entry %.*f   now %.*f   %s" % (
-            bold(s["instrument"]), s["side"], "{:,.0f}".format(abs(s["units"])), prec, s["entry"], prec, now,
-            signed(r_multiple(s["side"], s["entry"], s["initial_stop"], now))))
-        if stop is None:
+            bold(t["instrument"]), t["side"], "{:,.0f}".format(t["units"]), prec, t["entry"], prec, t["now"],
+            signed(t["r"])))
+        if t["stop"] is None:
             print("           " + paint("NO STOP AT BROKER - the watcher will replace it", "31"))
         else:
-            print("           stop %.*f   %s" % (prec, stop, dim(
-                "worst case %+.2fR" % r_multiple(s["side"], s["entry"], s["initial_stop"], stop))))
+            print("           stop %.*f   %s" % (prec, t["stop"], dim("worst case %+.2fR" % t["worst"])))
     print()
 
 
@@ -430,8 +502,15 @@ def stats(rows):
             "best": max(rs), "worst": min(rs)}
 
 
+def journal_rows():
+    if not JOURNAL.exists():
+        return []
+    with JOURNAL.open() as f:
+        return list(csv.DictReader(f))
+
+
 def cmd_stats():
-    rows = list(csv.DictReader(JOURNAL.open())) if JOURNAL.exists() else []
+    rows = journal_rows()
     if not rows:
         print(dim("\n  no closed trades yet\n"))
         return
@@ -467,12 +546,17 @@ def cmd_install(remove=False):
         plistlib.dump({
             "Label": LABEL,
             # caffeinate keeps the Mac awake for as long as the watcher lives
-            "ProgramArguments": ["/usr/bin/caffeinate", "-s", sys.executable, str(Path(__file__).resolve()), "run"],
+            "ProgramArguments": ["/usr/bin/caffeinate", "-s", sys.executable]
+                                + ([] if FROZEN else [str(Path(__file__).resolve())]) + ["run"],
             "EnvironmentVariables": {"FX_HOME": str(HOME)},
             "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 30,
             "StandardOutPath": logfile, "StandardErrorPath": logfile}, f)
     subprocess.check_call(["launchctl", "load", "-w", str(plist)])
     print("  watcher installed - starts at login, restarts if it dies.\n  log: " + logfile)
+
+
+def watcher_installed():
+    return (Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")).exists()
 
 
 def main(argv=None):

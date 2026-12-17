@@ -28,6 +28,12 @@ htmlcov/
 fxstop/config.ini
 fxstop/state.json
 fxstop/state.tmp
+fxstop/state.lock
 fxstop/journal.csv
 fxstop/heartbeat
 fxstop/watcher.log
+
+# fxstop app build output
+fxstop/build/
+fxstop/dist/
+fxstop/*.spec
