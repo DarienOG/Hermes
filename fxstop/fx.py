@@ -79,12 +79,16 @@ def trail_stop(side, entry, initial_stop, current_stop, peak, atr_now,
     The stop hangs `k x ATR` behind the best price seen since entry. k starts at
     `start_mult` and shrinks by `tighten_per_r` for each R of peak profit, down
     to `min_mult` (defaults: 3.0 at 0R, 2.0 at 2R, 1.0 from 4R on).
+
+    The gap is never narrower than the first stop's distance, scaled down by the
+    same k / start_mult: a first stop you placed wider than start_mult x ATR (beyond
+    a level, say) keeps its room instead of being pulled in on the first check.
     """
     d = 1 if side == "long" else -1
     risk = abs(entry - initial_stop)
     peak_r = max(0.0, (peak - entry) * d / risk)
     k = max(min_mult, start_mult - tighten_per_r * peak_r)
-    candidate = peak - d * k * atr_now
+    candidate = peak - d * max(k * atr_now, risk * k / start_mult)
     return candidate if (candidate - current_stop) * d > 0 else current_stop
 
 

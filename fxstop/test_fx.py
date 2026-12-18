@@ -449,3 +449,13 @@ def test_journal_records_style_and_exit_plan(fx):
     rows = list(_csv.DictReader(fx.JOURNAL.open()))
     assert rows[0]["trade_id"] == "3" and rows[0]["exit_plan"] == ""      # old row kept, new columns blank
     assert rows[1]["style"] == "swing" and rows[1]["exit_plan"] == "target"
+
+
+def test_a_wide_first_stop_keeps_its_room(fx):
+    # Stop placed 60 pips away beyond a level, ATR only 10 pips, start_mult 3.
+    entry, stop0, a = 1.1000, 1.0940, 0.0010
+    assert fx.trail_stop("long", entry, stop0, stop0, entry, a) == stop0        # not pulled in to 30 pips
+    assert 1.1005 - fx.trail_stop("long", entry, stop0, stop0, 1.1005, a) > 0.0059   # follows about 60 pips back
+    # At +2R (peak 1.1120) k is 2.0, so the gap is 60 x 2/3 = 40 pips.
+    assert fx.trail_stop("long", entry, stop0, stop0, 1.1120, a) == pytest.approx(1.1080)
+    assert fx.trail_stop("short", entry, 1.1060, 1.1060, entry, a) == 1.1060
