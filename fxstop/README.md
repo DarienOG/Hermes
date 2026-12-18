@@ -4,7 +4,8 @@ You pick the entry. It manages the exit.
 
 A small trade manager for OANDA: one command opens a position sized to risk 1% of
 the account, with a 3×ATR stop placed at the broker in the same order. A watcher
-then trails that stop every minute until the market takes you out. No take-profit.
+then trails that stop every minute until the market takes you out, or until an
+optional take-profit you set is reached.
 It does not pick trades.
 
 One file, standard library only, Python 3.8+.
@@ -99,6 +100,29 @@ The app also shows the nearest resistance and support beside the pair.
 
 The levels are found by rule from past prices. They are places to watch, not predictions,
 and the detector has not been tested for whether trading them is profitable.
+
+## Take-profit (optional)
+
+After the stop, you're asked about a target:
+
+```bash
+fx buy EUR_USD                          # asks: none, a detected level, or a price
+fx buy EUR_USD --target level           # just before the nearest resistance (support for a sell)
+fx buy EUR_USD --target 1.0850          # your own price; the whole trade closes there
+fx buy EUR_USD --target level --half    # half closes there, the rest keeps trailing
+fx buy EUR_USD --target none            # no target, no question
+```
+
+- **None**: the trailing stop decides the exit. Best for breakouts.
+- **Full**: the whole trade closes at the target. It is sent with the order and held at
+  OANDA, like the stop. Suits buying support / selling resistance: aim for the other side.
+- **Half**: when price reaches the target the watcher closes half and the rest keeps
+  trailing. This one is held by the watcher, so it needs the app or `fx run` going.
+
+A detected target sits `target_buffer_atr` (0.1) ATRs plus the spread before the level,
+so it fills before price turns. The reward-to-risk ratio is shown before you confirm,
+with a warning below 1 : 1. The journal records each trade's `style` and `exit_plan`
+(trail / target / half), and `fx stats` and the Journal tab break results down by plan.
 
 ## How the stop works
 

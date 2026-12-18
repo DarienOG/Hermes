@@ -24,7 +24,7 @@ class Cfg:
     max_slippage_pct, max_margin_pct, friday_cutoff = 10.0, 50.0, None
     account = "101-test"
     style = "swing"
-    level_buffer = 0.5
+    level_buffer, target_buffer = 0.5, 0.1
 
     def for_style(self, name):
         return self
@@ -49,19 +49,24 @@ class FakeBroker:
     def price(self, name, home):
         return self.bid, self.ask, True, 1.0
 
-    def market_order(self, name, units, stop, bound, style="swing"):
+    def market_order(self, name, units, stop, bound, comment, take_profit=None):
         fill = self.ask if float(units) > 0 else self.bid
-        self.last_bound = float(bound)
+        self.last_bound, self.last_tp = float(bound), take_profit
         self.trades["7"] = {"id": "7", "instrument": name, "price": str(fill), "currentUnits": units,
                             "initialUnits": units, "openTime": "2026-06-01T00:00:00.000000000Z",
                             "stopLossOrder": {"price": stop},
-                            "clientExtensions": {"tag": "fxstop", "comment": "stop=%s;style=%s" % (stop, style)}}
+                            "clientExtensions": {"tag": "fxstop", "comment": comment}}
         return {"orderFillTransaction": {"time": "2026-06-01T00:00:00.000000000Z",
                                          "tradeOpened": {"tradeID": "7", "units": units, "price": str(fill)}}}
 
     def set_stop(self, tid, price):
         self.trades[tid]["stopLossOrder"] = {"price": price}
         self.stop_updates.append(float(price))
+
+    def close_trade(self, tid, units=None):
+        self.partial = (tid, units)
+        t = self.trades[tid]
+        t["currentUnits"] = str(float(t["currentUnits"]) - float(units) * (1 if float(t["currentUnits"]) > 0 else -1))
 
     def open_trades(self):
         return dict(self.trades)
@@ -353,9 +358,10 @@ def test_stop_level_option_and_asking(fx):
     tid = fx.open_trade(api, cfg, "long", "EUR_USD", stop="level")
     assert fx.load_state()[tid]["initial_stop"] == level_stop
     # Asked on the command line: "1" picks the first level, "a" the ATR stop, anything else is a price.
-    assert fx.ask_stop(api, cfg, "short", "GBP_USD", ask=lambda prompt: "1") > 1.1053
-    assert fx.ask_stop(api, cfg, "short", "GBP_USD", ask=lambda prompt: "a") is None
-    assert fx.ask_stop(api, cfg, "short", "GBP_USD", ask=lambda prompt: "1.1100") == "1.1100"
+    ch = fx.stop_choices(api, cfg, "short", "GBP_USD")
+    assert fx.ask_stop(ch, ask=lambda prompt: "1") > 1.1053
+    assert fx.ask_stop(ch, ask=lambda prompt: "a") is None
+    assert fx.ask_stop(ch, ask=lambda prompt: "1.1100") == "1.1100"
 
 
 def test_no_level_on_that_side(fx):
@@ -363,3 +369,83 @@ def test_no_level_on_that_side(fx):
     assert fx.stop_choices(api, cfg, "long", "EUR_USD")["levels"] == []
     with pytest.raises(fx.FxError, match="no clear support"):
         fx.open_trade(api, cfg, "long", "EUR_USD", stop="level")
+
+
+def test_targets_sit_just_before_the_level_ahead(fx):
+    api, cfg = FakeBroker(), Cfg()
+    api.candles = lambda name, granularity, count=200: zigzag()
+    ch = fx.stop_choices(api, cfg, "long", "EUR_USD")
+    assert ch["target_kind"] == "resistance" and len(ch["targets"]) == 1
+    t = ch["targets"][0]
+    assert round(t["level"], 4) == 1.1053
+    assert t["price"] == pytest.approx(t["level"] - (0.1 * ch["atr"] + 0.0002), abs=1e-5)
+    ch = fx.stop_choices(api, cfg, "short", "EUR_USD")
+    assert ch["target_kind"] == "support" and ch["targets"][0]["price"] > ch["targets"][0]["level"]
+
+
+def test_asking_for_a_target(fx):
+    api, cfg = FakeBroker(), Cfg()
+    api.candles = lambda name, granularity, count=200: zigzag()
+    ch = fx.stop_choices(api, cfg, "long", "EUR_USD")
+    first = ch["targets"][0]["price"]
+    assert fx.ask_target(ch, None, ask=lambda p: "n") == (None, False)
+    assert fx.ask_target(ch, None, ask=lambda p: "") == (None, False)
+    assert fx.ask_target(ch, None, ask=lambda p: "1") == (first, False)
+    assert fx.ask_target(ch, None, ask=lambda p: "1h") == (first, True)
+    assert fx.ask_target(ch, None, ask=lambda p: "1.1100") == ("1.1100", False)
+
+
+def test_target_checks_and_reward_ratio(fx):
+    api, cfg = FakeBroker(), Cfg()
+    p = fx.plan_trade(api, cfg, "long", "EUR_USD", target="1.1062")     # entry 1.1002, stop 1.0972
+    assert p["target"] == 1.1062 and p["target_mode"] == "all"
+    assert p["reward_ratio"] == pytest.approx(2.0)
+    assert fx.plan_trade(api, cfg, "long", "EUR_USD")["target_mode"] is None
+    with pytest.raises(fx.FxError, match="above the entry"):
+        fx.plan_trade(api, cfg, "long", "EUR_USD", target="1.0990")
+    with pytest.raises(fx.FxError, match="should be a price"):
+        fx.plan_trade(api, cfg, "long", "EUR_USD", target="soon")
+
+
+def test_full_target_goes_to_the_broker(fx):
+    api, cfg = FakeBroker(), Cfg()
+    tid = fx.open_trade(api, cfg, "long", "EUR_USD", target="1.1062")
+    assert api.last_tp == "1.10620"
+    s = fx.load_state()[tid]
+    assert s["target"] == 1.1062 and s["target_mode"] == "all"
+    assert "tp=1.10620;tpm=all" in api.trades[tid]["clientExtensions"]["comment"]
+
+
+def test_half_target_closes_half_then_trails(fx):
+    api, cfg = FakeBroker(), Cfg()
+    tid = fx.open_trade(api, cfg, "long", "EUR_USD", target="1.1032", half=True)
+    assert api.last_tp is None                                      # held by the watcher, not OANDA
+    units = float(api.trades[tid]["currentUnits"])
+    fx.tick(api, cfg, say=lambda m: None)
+    assert not hasattr(api, "partial")                              # not there yet
+    api.bid, api.ask = 1.1033, 1.1035
+    fx.tick(api, cfg, say=lambda m: None)
+    assert api.partial == (tid, "%d" % (units // 2))
+    assert fx.load_state()[tid]["target_done"] is True
+    api.bid, api.ask = 1.1040, 1.1042
+    fx.tick(api, cfg, say=lambda m: None)
+    assert api.partial == (tid, "%d" % (units // 2))                # only once
+    # Lost from state: adoption sees the smaller size and knows half is gone.
+    fx.save_state({})
+    fx.tick(api, cfg, say=lambda m: None)
+    s = fx.load_state()[tid]
+    assert s["target"] == 1.1032 and s["target_mode"] == "half" and s["target_done"] is True
+
+
+def test_journal_records_style_and_exit_plan(fx):
+    import csv as _csv
+    fx.JOURNAL.write_text("closed_at,trade_id,instrument,side,units,entry,initial_stop,exit,r,r_net,pl,"
+                          "financing,currency,hours_held\n"
+                          "2026-05-01T00:00:00Z,3,EUR_USD,long,1000,1.1,1.09,1.12,2.00,,20,0.00,USD,5.0\n")
+    api, cfg = FakeBroker(), Cfg()
+    tid = fx.open_trade(api, cfg, "long", "EUR_USD", target="1.1062")
+    api.stop_out(tid)
+    fx.tick(api, cfg, say=lambda m: None)
+    rows = list(_csv.DictReader(fx.JOURNAL.open()))
+    assert rows[0]["trade_id"] == "3" and rows[0]["exit_plan"] == ""      # old row kept, new columns blank
+    assert rows[1]["style"] == "swing" and rows[1]["exit_plan"] == "target"

@@ -42,7 +42,8 @@ HOME.mkdir(parents=True, exist_ok=True)
 CONFIG, STATE, JOURNAL, HEARTBEAT = (HOME / n for n in ("config.ini", "state.json", "journal.csv", "heartbeat"))
 LABEL = "com.fxstop.watcher"
 JOURNAL_FIELDS = ["closed_at", "trade_id", "instrument", "side", "units", "entry", "initial_stop",
-                  "exit", "r", "r_net", "pl", "financing", "currency", "hours_held"]
+                  "exit", "r", "r_net", "pl", "financing", "currency", "hours_held", "style", "exit_plan"]
+EXIT_PLANS = {None: "trail", "all": "target", "half": "half"}       # how a trade was meant to exit
 TAG = "fxstop"                               # marks our trades at the broker
 
 
@@ -102,11 +103,11 @@ STYLE_KEYS = {
     "interval_seconds": ("interval", int), "max_spread_percent_of_stop": ("max_spread_pct", float),
     "max_slippage_percent_of_stop": ("max_slippage_pct", float), "max_margin_percent": ("max_margin_pct", float),
     "friday_cutoff_utc": ("friday_cutoff", lambda v: int(v) if v else None),
-    "level_buffer_atr": ("level_buffer", float)}
+    "level_buffer_atr": ("level_buffer", float), "target_buffer_atr": ("target_buffer", float)}
 BASE_VALUES = {"risk_percent": "1.0", "atr_period": "14", "atr_timeframe": "H1", "atr_multiple": "3.0",
                "tightest_multiple": "1.0", "tighten_per_r": "0.5", "interval_seconds": "60",
                "max_spread_percent_of_stop": "10.0", "max_slippage_percent_of_stop": "10.0",
-               "max_margin_percent": "50.0", "friday_cutoff_utc": "20", "level_buffer_atr": "0.5"}
+               "max_margin_percent": "50.0", "friday_cutoff_utc": "20", "level_buffer_atr": "0.5", "target_buffer_atr": "0.1"}
 # What `--style day` changes unless [style.day] in config.ini says otherwise.
 DAY_VALUES = {"risk_percent": "0.5", "atr_timeframe": "M15", "atr_multiple": "2.0", "tighten_per_r": "0.5",
               "tightest_multiple": "1.0", "interval_seconds": "15",
@@ -257,13 +258,16 @@ class Oanda:
         except (OSError, ValueError) as e:
             raise FxError("price stream: %s" % e)
 
-    def market_order(self, name, units, stop_price, price_bound, style="swing"):
+    def market_order(self, name, units, stop_price, price_bound, comment, take_profit=None):
         """Fill-or-kill at no worse than `price_bound`, stop attached, trade tagged as ours."""
-        return self.request("POST", self.acct + "/orders", body={"order": {
+        order = {
             "type": "MARKET", "instrument": name, "units": units, "timeInForce": "FOK",
             "positionFill": "DEFAULT", "priceBound": price_bound,
             "stopLossOnFill": {"price": stop_price, "timeInForce": "GTC"},
-            "tradeClientExtensions": {"tag": TAG, "comment": "stop=%s;style=%s" % (stop_price, style)}}})
+            "tradeClientExtensions": {"tag": TAG, "comment": comment}}
+        if take_profit:                 # a target held at the broker: closes the whole trade there
+            order["takeProfitOnFill"] = {"price": take_profit, "timeInForce": "GTC"}
+        return self.request("POST", self.acct + "/orders", body={"order": order})
 
     def tag_trade(self, trade_id, stop_price, style="swing"):
         return self.request("PUT", self.acct + "/trades/%s/clientExtensions" % trade_id,
@@ -279,8 +283,10 @@ class Oanda:
     def trade(self, trade_id):
         return self.request("GET", self.acct + "/trades/" + trade_id)["trade"]
 
-    def close_trade(self, trade_id):
-        return self.request("PUT", self.acct + "/trades/%s/close" % trade_id)
+    def close_trade(self, trade_id, units=None):
+        """Close a trade, or just `units` of it."""
+        return self.request("PUT", self.acct + "/trades/%s/close" % trade_id,
+                            body={"units": units} if units else None)
 
 
 # ---------------------------------------------------------------- state & journal
@@ -318,6 +324,12 @@ def journal_close(s, trade_id, closed):
     if s.get("risk_amount") and closed.get("realizedPL") not in (None, ""):
         net = "%.2f" % ((float(closed["realizedPL"]) + financing) / s["risk_amount"])
     hours = (parse_time(closed["closeTime"]) - parse_time(s["opened"])).total_seconds() / 3600
+    old = journal_rows()
+    if old and list(old[0]) != JOURNAL_FIELDS:       # written by an earlier version: add the new columns
+        with JOURNAL.open("w", newline="") as f:
+            w = csv.DictWriter(f, JOURNAL_FIELDS, restval="", extrasaction="ignore")
+            w.writeheader()
+            w.writerows(old)
     new = not JOURNAL.exists()
     with JOURNAL.open("a", newline="") as f:
         w = csv.DictWriter(f, JOURNAL_FIELDS)
@@ -328,7 +340,8 @@ def journal_close(s, trade_id, closed):
                     "entry": s["entry"], "initial_stop": s["initial_stop"], "exit": exit_price,
                     "r": "%.2f" % r, "r_net": net, "pl": closed.get("realizedPL", ""),
                     "financing": "%.2f" % financing, "currency": s["currency"],
-                    "hours_held": "%.1f" % hours})
+                    "hours_held": "%.1f" % hours, "style": s.get("style", "swing"),
+                    "exit_plan": EXIT_PLANS.get(s.get("target_mode"), "trail")})
     return r
 
 
@@ -432,8 +445,18 @@ def stop_choices(api, cfg, side, pair):
         choices.append({"level": lv["price"], "touches": lv["touches"], "stop": stop,
                         "age_minutes": lv["age"] * info["bar_minutes"],
                         "distance": (entry - stop) * d, "tight": (entry - stop) * d < vol})
+    # Targets sit a little before the level on the profit side, so they fill before price turns.
+    early = cfg.target_buffer * vol + (ask - bid)
+    ahead = [lv for lv in info["levels"] if (lv["price"] - ask if d > 0 else bid - lv["price"]) > 0]
+    targets = []
+    for lv in sorted(ahead, key=lambda lv: abs(entry - lv["price"])):
+        price = round(lv["price"] - d * early, prec)
+        if (price - entry) * d > 0 and len(targets) < 3:
+            targets.append({"level": lv["price"], "touches": lv["touches"], "price": price,
+                            "age_minutes": lv["age"] * info["bar_minutes"], "distance": (price - entry) * d})
     atr_stop = round(entry - d * cfg.start_mult * vol, prec)
-    return {"name": info["name"], "side": side, "entry": entry, "prec": prec, "pip": info["pip"], "atr": vol,
+    return {"targets": targets, "target_kind": "resistance" if d > 0 else "support",
+            "name": info["name"], "side": side, "entry": entry, "prec": prec, "pip": info["pip"], "atr": vol,
             "timeframe": cfg.timeframe, "start_mult": cfg.start_mult, "kind": "support" if d > 0 else "resistance",
             "levels": choices, "atr_stop": atr_stop, "atr_distance": (entry - atr_stop) * d}
 
@@ -443,11 +466,10 @@ def ago(minutes):
         else "under an hour ago"
 
 
-def ask_stop(api, cfg, side, pair, ask=input):
+def ask_stop(ch, ask=input):
     """Command line: ask where the first stop should go. Returns a price, or None for the ATR stop."""
-    ch = stop_choices(api, cfg, side, pair)
     prec, pip = ch["prec"], ch["pip"]
-    where = "below" if side == "long" else "above"
+    where = "below" if ch["side"] == "long" else "above"
     print("\n  Where should the first stop go?")
     for i, lv in enumerate(ch["levels"], 1):
         print("    %d  %s %s %.*f   %s   stop %.*f   %.1f pips%s" % (
@@ -466,11 +488,39 @@ def ask_stop(api, cfg, side, pair, ask=input):
     return answer
 
 
-def plan_trade(api, cfg, side, pair, stop=None):
+def ask_target(ch, stop, ask=input):
+    """Command line: ask for a take-profit. Returns (price or None, close only half there?)."""
+    prec, pip = ch["prec"], ch["pip"]
+    d = 1 if ch["side"] == "long" else -1
+    try:
+        risk = ch["atr_distance"] if stop is None else (ch["entry"] - float(stop)) * d
+    except ValueError:
+        risk = 0
+    where = "before"
+    print("\n  Take profit?")
+    print("    n  no target   %s" % dim("the trailing stop decides the exit (best for breakouts)"))
+    for i, lv in enumerate(ch["targets"], 1):
+        print("    %d  %s %s %.*f   %s   target %.*f   %.1f pips%s" % (
+            i, where, ch["target_kind"], prec, lv["level"],
+            dim("%d touches, last %s" % (lv["touches"], ago(lv["age_minutes"]))), prec, lv["price"],
+            lv["distance"] / pip, "   reward %.1fx the risk" % (lv["distance"] / risk) if risk > 0 else ""))
+    answer = ask("       or type a price; add h to close only half there (1h)  > ").strip().lower()
+    half = answer.endswith("h")
+    answer = answer.rstrip("h").strip()
+    if answer in ("", "n"):
+        return None, False
+    if answer.isdigit() and 1 <= int(answer) <= len(ch["targets"]):
+        return ch["targets"][int(answer) - 1]["price"], half
+    return answer, half
+
+
+def plan_trade(api, cfg, side, pair, stop=None, target=None, target_mode="all"):
     """Work out size and stop for a new trade. Sends nothing.
 
     `stop` is an optional price for the first stop (just beyond support or
-    resistance, say). Without it the stop is start_mult x ATR from the entry."""
+    resistance, say). Without it the stop is start_mult x ATR from the entry.
+    `target` is an optional take-profit price; `target_mode` is "all" (the whole
+    trade closes there) or "half" (half closes, the rest keeps trailing)."""
     name = normalise(pair)
     d = 1 if side == "long" else -1
     meta = api.instrument(name)
@@ -496,6 +546,18 @@ def plan_trade(api, cfg, side, pair, stop=None):
         distance = cfg.start_mult * vol
         stop = round(entry - d * distance, prec)
     check_guards(api, cfg, name, acct, api.open_trades(), ask - bid, distance)
+    ratio = None
+    if target in (None, ""):
+        target = None
+    else:
+        try:
+            target = round(float(target), prec)
+        except (TypeError, ValueError):
+            raise FxError("the target should be a price, like %.*f" % (prec, entry + d * 2 * distance))
+        if (target - entry) * d <= 0:
+            raise FxError("a %s target has to be %s the entry price (%.*f)"
+                          % (side, "above" if d > 0 else "below", prec, entry))
+        ratio = (target - entry) * d / abs(entry - stop)
 
     unit_prec = meta.get("tradeUnitsPrecision", 0)
     units = position_size(nav, cfg.risk_percent, abs(entry - stop), conv, unit_prec)
@@ -514,6 +576,7 @@ def plan_trade(api, cfg, side, pair, stop=None):
     return {"name": name, "side": side, "units": ("%f" % units).rstrip("0").rstrip("."),
             "entry": entry, "stop": stop, "bound": bound, "prec": prec, "distance": distance,
             "tradeable": tradeable, "reduced": reduced, "conv": conv, "style": cfg.style,
+            "target": target, "target_mode": target_mode if target is not None else None, "reward_ratio": ratio,
             "custom": custom, "tight": distance < vol, "atr": vol, "pip": 10 ** meta["pipLocation"],
             "risk": risk, "risk_percent": 100 * risk / nav, "currency": cur, "nav": nav}
 
@@ -523,8 +586,13 @@ def send_trade(api, plan):
     if not plan["tradeable"]:
         raise FxError("%s is not tradeable right now (market closed?)" % plan["name"])
     prec = plan["prec"]
+    stop_text = "%.*f" % (prec, plan["stop"])
+    comment = "stop=%s;style=%s" % (stop_text, plan["style"])
+    if plan["target"] is not None:
+        comment += ";tp=%.*f;tpm=%s" % (prec, plan["target"], plan["target_mode"])
     resp = api.market_order(plan["name"], ("-" if plan["side"] == "short" else "") + plan["units"],
-                            "%.*f" % (prec, plan["stop"]), "%.*f" % (prec, plan["bound"]), plan["style"])
+                            stop_text, "%.*f" % (prec, plan["bound"]), comment,
+                            "%.*f" % (prec, plan["target"]) if plan["target_mode"] == "all" else None)
     opened = (resp.get("orderFillTransaction") or {}).get("tradeOpened")
     if not opened:
         cancel = resp.get("orderCancelTransaction") or resp.get("orderRejectTransaction") or {}
@@ -536,7 +604,8 @@ def send_trade(api, plan):
     units = float(opened["units"])
     record = {"instrument": plan["name"], "side": plan["side"], "units": units,
               "entry": fill, "initial_stop": plan["stop"], "peak": fill, "currency": plan["currency"],
-              "style": plan["style"], "risk_amount": abs(units) * abs(fill - plan["stop"]) * plan["conv"],
+              "style": plan["style"], "target": plan["target"], "target_mode": plan["target_mode"],
+              "target_done": False, "risk_amount": abs(units) * abs(fill - plan["stop"]) * plan["conv"],
               "opened": resp["orderFillTransaction"]["time"]}
     update_state(lambda state: state.__setitem__(opened["tradeID"], record))
     return opened["tradeID"], fill
@@ -556,6 +625,8 @@ def adopt_orphans(api, state, open_now, say):
         record = {"instrument": t["instrument"], "side": "long" if units > 0 else "short", "units": units,
                   "entry": entry, "initial_stop": stop, "peak": entry, "currency": cur,
                   "style": note.get("style", "swing"),
+                  "target": float(note["tp"]) if "tp" in note else None, "target_mode": note.get("tpm"),
+                  "target_done": abs(float(t["currentUnits"])) < abs(units),
                   "risk_amount": abs(units) * abs(entry - stop) * api.price(t["instrument"], cur)[3],
                   "opened": t["openTime"]}
         state[tid] = record
@@ -563,19 +634,29 @@ def adopt_orphans(api, state, open_now, say):
         say("%s %s found at the broker - now managing it" % (record["instrument"], record["side"]))
 
 
-def open_trade(api, cfg, side, pair, dry=False, confirm=input, stop=None, ask=None):
+def open_trade(api, cfg, side, pair, dry=False, confirm=input, stop=None, ask=None, target=None, half=False):
     """`stop` is a price, "atr" for the standard stop, or "level" for the nearest
-    detected level. With no `stop`, `ask` (if given) asks which to use."""
+    detected level. `target` is a price, "level" or "none". Where one is not
+    given, `ask` (if given) asks."""
+    wanted = stop == "level" or target == "level" or (ask and (stop is None or target is None))
+    ch = stop_choices(api, cfg, side, pair) if wanted else None
     if stop == "level":
-        found = stop_choices(api, cfg, side, pair)
-        if not found["levels"]:
-            raise FxError("no clear %s found %s the price" % (found["kind"], "below" if side == "long" else "above"))
-        stop = found["levels"][0]["stop"]
+        if not ch["levels"]:
+            raise FxError("no clear %s found %s the price" % (ch["kind"], "below" if side == "long" else "above"))
+        stop = ch["levels"][0]["stop"]
     elif stop == "atr":
         stop = None
     elif stop is None and ask:
-        stop = ask_stop(api, cfg, side, pair, ask)
-    p = plan_trade(api, cfg, side, pair, stop)
+        stop = ask_stop(ch, ask)
+    if target == "level":
+        if not ch["targets"]:
+            raise FxError("no clear %s found to aim for" % ch["target_kind"])
+        target = ch["targets"][0]["price"]
+    elif target == "none":
+        target = None
+    elif target is None and ask:
+        target, half = ask_target(ch, stop, ask)
+    p = plan_trade(api, cfg, side, pair, stop, target, "half" if half else "all")
     prec = p["prec"]
     print()
     print("  %s  %s %s   %s%s" % (bold(p["name"]), side, p["units"], banner(cfg),
@@ -589,6 +670,12 @@ def open_trade(api, cfg, side, pair, dry=False, confirm=input, stop=None, ask=No
             cfg.start_mult, cfg.atr_period, cfg.timeframe, prec, p["distance"]))))
     if p["tight"]:
         print("  " + paint("this stop is tighter than one ATR - ordinary noise can hit it", "33"))
+    if p["target"] is not None:
+        print("  target  %.*f   %s" % (prec, p["target"], dim("%s, reward %.1fx the risk" % (
+            "the whole trade closes there" if p["target_mode"] == "all" else "half closes there, the rest trails",
+            p["reward_ratio"]))))
+        if p["reward_ratio"] < 1:
+            print("  " + paint("the target is closer than the stop: you risk more than you can make", "33"))
     print("  risk    %.2f %s   %s" % (p["risk"], p["currency"], dim("%.2f%% of %.2f" % (p["risk_percent"], p["nav"]))))
     if p["reduced"]:
         print("  " + paint("size reduced to stay within the margin limit", "33"))
@@ -629,6 +716,8 @@ def tick(api, cfg, say=log):
             for tid, peak in peaks.items():
                 if tid in fresh:
                     fresh[tid]["peak"] = peak
+                    if state[tid].get("target_done"):
+                        fresh[tid]["target_done"] = True
         update_state(remember)
     HEARTBEAT.write_text("%s %s" % (time.time(), os.getpid()))
 
@@ -660,6 +749,16 @@ def trail_one(api, cfg, tid, s, broker_trade, cur, say):
     now = bid if side == "long" else ask
     since = [(h if side == "long" else l) for t, h, l, _, _ in candles if t >= s["opened"]]
     s["peak"] = max([s["peak"], now] + since) if side == "long" else min([s["peak"], now] + since)
+
+    # Half-off target: once price is there, close half and let the rest trail.
+    if s.get("target") is not None and s.get("target_mode") == "half" and not s.get("target_done") \
+            and (now - s["target"]) * d >= 0:
+        scale = 10 ** meta.get("tradeUnitsPrecision", 0)
+        half = math.floor(abs(float(broker_trade["currentUnits"])) / 2 * scale) / scale
+        if half >= float(meta.get("minimumTradeSize", 1)):
+            api.close_trade(tid, ("%f" % half).rstrip("0").rstrip("."))
+            say("%s %s reached its target %.*f - closed half, trailing the rest" % (name, side, prec, s["target"]))
+        s["target_done"] = True
 
     order = broker_trade.get("stopLossOrder")
     current = float(order["price"]) if order else None
@@ -725,6 +824,8 @@ def snapshot(api, cfg):
         rows.append({"id": tid, "instrument": s["instrument"], "side": s["side"], "units": abs(s["units"]),
                      "entry": s["entry"], "now": now, "stop": stop, "initial_stop": s["initial_stop"],
                      "risk_amount": s.get("risk_amount", 0.0), "style": s.get("style", "swing"),
+                     "target": s.get("target"), "target_mode": s.get("target_mode"),
+                     "target_done": bool(s.get("target_done")),
                      "prec": api.instrument(s["instrument"])["displayPrecision"],
                      "r": r_multiple(s["side"], s["entry"], s["initial_stop"], now),
                      "worst": r_multiple(s["side"], s["entry"], s["initial_stop"], stop) if stop else None})
@@ -750,6 +851,9 @@ def cmd_status(api, cfg):
             print("           " + paint("NO STOP AT BROKER - the watcher will replace it", "31"))
         else:
             print("           stop %.*f   %s" % (prec, t["stop"], dim("worst case %+.2fR" % t["worst"])))
+        if t["target"] is not None:
+            print("           target %.*f   %s" % (prec, t["target"], dim(
+                "whole trade" if t["target_mode"] == "all" else "half taken" if t["target_done"] else "half, rest trails")))
     print()
 
 
@@ -809,6 +913,12 @@ def cmd_stats():
         bold(str(st["trades"])), 100 * st["win_rate"], signed(st["avg_win"]), signed(st["avg_loss"])))
     print("  expectancy %s per trade   total %s   profit factor %.2f" % (
         signed(st["expectancy"]), signed(st["total"]), st["profit_factor"]))
+    plans = sorted({x.get("exit_plan") or "trail" for x in rows})
+    if len(plans) > 1:
+        for plan in plans:
+            sub = stats([x for x in rows if (x.get("exit_plan") or "trail") == plan])
+            print("  %-7s %3d trades   %.0f%% winners   %s per trade" % (
+                plan, sub["trades"], 100 * sub["win_rate"], signed(sub["expectancy"])))
     if st["trades"] < 30:
         print(dim("  (%d trades is too few to judge an edge - aim for 30+)" % st["trades"]))
     print()
@@ -855,6 +965,9 @@ def main(argv=None):
         p.add_argument("--style", default="swing", help="swing (default), day, or your own [style.name]")
         p.add_argument("--stop", help="first stop: a price, 'level' (nearest detected support or resistance) "
                                       "or 'atr' (the standard stop). Without it you are asked.")
+        p.add_argument("--target", help="take-profit: a price, 'level' (just before the nearest level ahead) "
+                                        "or 'none'. Without it you are asked.")
+        p.add_argument("--half", action="store_true", help="close only half at the target; the rest keeps trailing")
     lv = sub.add_parser("levels", help="detected support and resistance for a pair")
     lv.add_argument("pair")
     lv.add_argument("--style", default="swing")
@@ -874,7 +987,7 @@ def main(argv=None):
         api = Oanda(cfg.token, cfg.account, cfg.live)
         if args.cmd in ("buy", "sell"):
             open_trade(api, cfg, "long" if args.cmd == "buy" else "short", args.pair, args.dry, stop=args.stop,
-                       ask=input if sys.stdin.isatty() else None)
+                       ask=input if sys.stdin.isatty() else None, target=args.target, half=args.half)
         elif args.cmd == "levels":
             cmd_levels(api, cfg, args.pair)
         elif args.cmd == "status":

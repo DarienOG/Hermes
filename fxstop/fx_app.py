@@ -151,9 +151,21 @@ def guide(cfg):
         ("body", "The stop hangs a set number of ATRs behind the best price reached since entry, and only ever moves in "
                  "your favour. It starts %g ATRs back so normal noise doesn't knock you out. For each R of profit the gap "
                  "shrinks by %g ATR, down to %g ATR once the trade has reached +%gR." % (start, per_r, tight, full_at)),
-        ("term", "No take-profit"),
-        ("body", "There is no target price. A winner runs until the trailing stop catches it. "
-                 "Expect many small losses and scratches, and a few large wins that pay for them."),
+        ("term", "Take-profit (optional)"),
+        ("body", "After the stop, the app asks whether to set a target. With none, a winner runs until the trailing "
+                 "stop catches it: many small losses and scratches, and a few large wins that pay for them."),
+        ("example", "None    the trailing stop decides the exit (best for breakouts)"),
+        ("example", "Full    the whole trade closes at the target, held at OANDA like the stop"),
+        ("example", "Half    half closes at the target, the rest keeps trailing"),
+        ("body", "The app offers the nearest level ahead (resistance for a buy, support for a sell), set slightly "
+                 "before it so the order fills before price turns. Full suits buying support and selling resistance: "
+                 "aim for the other side of the range. Half is held by the app, so it needs the app or the 24/7 "
+                 "watcher running."),
+        ("term", "Reward : risk"),
+        ("body", "How far the target is compared with the stop. 2 : 1 means a win pays twice what a loss costs. "
+                 "Below 1 : 1 you need to win most trades just to break even, so the app warns you. "
+                 "The journal records each trade's exit plan, so you can see which one works for you."),
+        ("example", "Win 40% at 2 : 1   ->   0.4 x 2  -  0.6 x 1   =   +0.2R per trade"),
         ("term", "Gap and slippage"),
         ("body", "A stop is not a guaranteed price. If the market jumps past it, over a weekend or on news, the trade "
                  "closes at the next available price, which can be worse. Slippage is that difference. "
@@ -205,7 +217,7 @@ def guide(cfg):
                  "A tight stop also means a big position for the same risk, so more leverage."),
         ("term", "The trail still applies"),
         ("body", "After entry the stop trails behind the best price exactly as before, measured in your own R. "
-                 "There is no profit target, and no automatic exit at the end of the day or before the weekend."),
+                 "There is no automatic exit at the end of the day or before the weekend."),
 
         ("section", "TRADING HOURS  (EASTERN TIME)"),
         ("body", "Forex trades from Sunday 5pm to Friday 5pm, following the business day around the world. Each pair is busiest "
@@ -483,10 +495,8 @@ class App:
         grid.columnconfigure(1, weight=1)
 
         def go(stop, described):
-            self.dismiss()
             self.stop_label = described
-            self.enable(False)
-            self.background(lambda: fx.plan_trade(self.api, cfg, ch["side"], ch["name"], stop), self.confirm)
+            self.target_sheet(ch, cfg, stop)
 
         def option(r, title, sub, sub_colour=MUTE):
             box = tk.Frame(grid, bg=RAISED)
@@ -528,6 +538,83 @@ class App:
         buttons = tk.Frame(inner, bg=RAISED)
         buttons.pack(fill="x", pady=(16, 0))
         Button(buttons, "Cancel", self.dismiss, 92, 36, RAISED, LINE, MUTE, 11).pack(side="right")
+
+    def target_sheet(self, ch, cfg, stop):
+        """Ask about a take-profit: none, just before a detected level, or a typed price.
+        Each can close the whole trade there, or only half and let the rest trail."""
+        self.dismiss()
+        buy = ch["side"] == "long"
+        d = 1 if buy else -1
+        prec, pip = ch["prec"], ch["pip"]
+        try:
+            risk = ch["atr_distance"] if stop is None else (ch["entry"] - float(stop)) * d
+        except ValueError:
+            risk = 0
+        frame = tk.Frame(self.page, bg=RAISED, highlightthickness=1, highlightbackground=FAINT)
+        frame.place(relx=0.5, rely=0.47, anchor="center")
+        self.sheet_frame = frame
+        inner = tk.Frame(frame, bg=RAISED, padx=28, pady=24)
+        inner.pack()
+        label(inner, "Take profit?", 16, TEXT, "bold").pack(anchor="w")
+        label(inner, "Full closes the whole trade at the target.  Half closes half there and trails the rest.",
+              10, MUTE).pack(anchor="w", pady=(4, 12))
+        grid = tk.Frame(inner, bg=RAISED)
+        grid.pack(fill="x")
+        grid.columnconfigure(1, weight=1)
+
+        def go(target, mode):
+            self.dismiss()
+            self.enable(False)
+            self.background(lambda: fx.plan_trade(self.api, cfg, ch["side"], ch["name"], stop, target, mode),
+                            self.confirm)
+
+        def option(r, title, sub, sub_colour=MUTE):
+            box = tk.Frame(grid, bg=RAISED)
+            box.grid(row=r, column=0, sticky="w", pady=7, padx=(0, 34))
+            label(box, title, 12, TEXT, "bold").pack(anchor="w")
+            label(box, sub, 9, sub_colour).pack(anchor="w")
+
+        def two_buttons(r, pick):
+            Button(grid, "Full", lambda: pick("all"), 56, 30, LINE, FAINT, TEXT, 10, radius=7).grid(
+                row=r, column=2, sticky="e", padx=(0, 6))
+            Button(grid, "Half", lambda: pick("half"), 56, 30, LINE, FAINT, TEXT, 10, radius=7).grid(
+                row=r, column=3, sticky="e")
+
+        option(0, "No target", "The trailing stop decides the exit.  Best for breakouts.")
+        Button(grid, "Use", lambda: go(None, "all"), 118, 30, LINE, FAINT, TEXT, 10, radius=7).grid(
+            row=0, column=2, columnspan=2, sticky="e")
+        r = 1
+        kind = ch["target_kind"]
+        for lv in ch["targets"]:
+            ratio = lv["distance"] / risk if risk > 0 else None
+            option(r, "Before %s %.*f" % (kind, prec, lv["level"]),
+                   "%d touches, last %s" % (lv["touches"], fx.ago(lv["age_minutes"])) +
+                   ("   \u00b7   reward under the risk" if ratio is not None and ratio < 1 else ""),
+                   AMBER if ratio is not None and ratio < 1 else MUTE)
+            label(grid, "%.*f   %.1f pips%s" % (prec, lv["price"], lv["distance"] / pip,
+                                                "   %.1f\u00d7" % ratio if ratio else ""), 11, TEXT, mono=True).grid(
+                row=r, column=1, sticky="e", padx=(0, 18))
+            two_buttons(r, lambda mode, lv=lv: go(lv["price"], mode))
+            r += 1
+        if not ch["targets"]:
+            option(r, "No clear %s ahead" % kind,
+                   "Nothing turned price there at least twice in the last 500 %s candles" % ch["timeframe"])
+            r += 1
+        option(r, "Your own price", "Type the target")
+        own = tk.Entry(grid, width=10, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat", font=(MONO, 12),
+                       highlightthickness=1, highlightbackground=LINE, highlightcolor=BLUE, justify="right")
+        own.grid(row=r, column=1, sticky="e", padx=(0, 18), ipady=4)
+
+        def use_own(mode):
+            if own.get().strip():
+                go(own.get().strip(), mode)
+        own.bind("<Return>", lambda e: use_own("all"))
+        two_buttons(r, use_own)
+        buttons = tk.Frame(inner, bg=RAISED)
+        buttons.pack(fill="x", pady=(16, 0))
+        Button(buttons, "Cancel", self.dismiss, 92, 36, RAISED, LINE, MUTE, 11).pack(side="right")
+        Button(buttons, "Back", lambda: self.stop_sheet(ch, cfg), 92, 36, RAISED, LINE, MUTE, 11).pack(
+            side="right", padx=8)
 
     # ------------------------------------------------------------ trading hours
 
@@ -637,7 +724,7 @@ class App:
                 self.summary.config(text="")
                 self.draw_guide()
         elif self.tab == "open":
-            signature = ("open", [(t["id"], t["stop"]) for t in self.rows])
+            signature = ("open", [(t["id"], t["stop"], t.get("target_done")) for t in self.rows])
             if signature == self.shown:
                 return
             self.shown = signature
@@ -645,7 +732,7 @@ class App:
             if not self.rows:
                 return self.empty("No open trades.  Choose a pair, then Buy or Sell.")
             self.grid_header([("Pair", 3), ("Side", 2), ("Style", 2), ("Units", 3), ("Entry", 3), ("Now", 3), ("Result", 3),
-                              ("Stop", 3), ("If stopped now", 3), ("", 2)])
+                              ("Stop", 3), ("If stopped", 3), ("Target", 3), ("", 2)])
             for i, t in enumerate(self.rows):
                 row, p = 2 + i, t["prec"]
                 long = t["side"] == "long"
@@ -668,8 +755,15 @@ class App:
                 else:
                     cell(7, "%.*f" % (p, t["stop"]))
                     cell(8, "%+.2fR" % t["worst"], color=UP if t["worst"] > 0 else MUTE)
+                if t.get("target") is None:
+                    cell(9, "\u2014", color=MUTE)
+                elif t.get("target_mode") == "half":
+                    cell(9, "%.*f \u00bd" % (p, t["target"]) if not t.get("target_done") else "\u00bd taken",
+                         color=UP if t.get("target_done") else TEXT)
+                else:
+                    cell(9, "%.*f" % (p, t["target"]))
                 Button(self.body, "Close", lambda t=t: self.close(t), 64, 28, fill=RAISED, hover=LINE,
-                       fg=TEXT, size=9, radius=7).grid(row=row, column=9, sticky="e")
+                       fg=TEXT, size=9, radius=7).grid(row=row, column=10, sticky="e")
         else:
             signature = ("journal", len(self.journal))
             if signature == self.shown:
@@ -679,9 +773,15 @@ class App:
                 self.summary.config(text="")
                 return self.empty("No closed trades yet.  Every exit is recorded here in R.")
             st = fx.stats(self.journal)
+            plans = sorted({x.get("exit_plan") or "trail" for x in self.journal})
+            by_plan = ""
+            if len(plans) > 1:
+                by_plan = "   \u00b7   " + ",  ".join("%s %+.2fR" % (
+                    plan, fx.stats([x for x in self.journal if (x.get("exit_plan") or "trail") == plan])["expectancy"])
+                    for plan in plans) + " each"
             self.summary.config(text="%d trades   \u00b7   %.0f%% winners   \u00b7   %+.2fR total%s" % (
                 st["trades"], 100 * st["win_rate"], st["total"],
-                "   \u00b7   too few to judge yet" if st["trades"] < 30 else ""))
+                by_plan or ("   \u00b7   too few to judge yet" if st["trades"] < 30 else "")))
             self.grid_header([("Closed", 3), ("Pair", 3), ("Side", 2), ("Result", 3), ("Profit / loss", 4), ("Held", 2)])
             for i, x in enumerate(reversed(self.journal[-7:])):
                 r, long = fx.row_r(x), x["side"] == "long"
@@ -806,7 +906,7 @@ class App:
         except fx.FxError as e:
             return self.risk.config(text=str(e), fg=DOWN)
         self.risk.config(fg=MUTE, text="Risks %g%% of the account   \u00b7   first stop: a level, %g\u00d7 ATR (%s) "
-                                       "or your price, you choose   \u00b7   checked every %ds   \u00b7   no take-profit"
+                                       "or your price, you choose   \u00b7   checked every %ds   \u00b7   target optional"
                                        % (c.risk_percent, c.start_mult, c.timeframe, c.interval))
 
     def settings(self):
@@ -964,10 +1064,14 @@ class App:
     def confirm(self, p):
         self.enable(True)
         buy = p["side"] == "long"
-        note = "The stop is placed at OANDA together with the order."
+        note = "The stop is placed at OANDA together with the order." + (
+            "  So is the target." if p["target_mode"] == "all" else
+            "  The app closes half at the target, so keep it or the 24/7 watcher running." if p["target"] else "")
         if hours.status(p["name"], datetime.now(timezone.utc)) == "quiet":
             note = ("%s is in its quiet hours: smaller moves, and the stop is sized from a quiet ATR.  "
                     % p["name"].replace("_", "/")) + note
+        if p["target"] is not None and p["reward_ratio"] < 1:
+            note = "The target is closer than the stop: a win pays less than a loss costs.  " + note
         if p["tight"]:
             note = "This stop is tighter than one ATR, so ordinary noise can hit it.  " + note
         if p["reduced"]:
@@ -984,7 +1088,10 @@ class App:
                    [("Entry, about", "%.*f" % (p["prec"], p["entry"])),
                     (self.stop_label, "%.*f" % (p["prec"], p["stop"])),
                     ("Distance to stop", "%.1f pips" % (p["distance"] / p["pip"])),
-                    ("At risk", "%.2f %s  (%.2f%%)" % (p["risk"], p["currency"], p["risk_percent"]))],
+                    ("At risk", "%.2f %s  (%.2f%%)" % (p["risk"], p["currency"], p["risk_percent"]))] +
+                   ([("Target" if p["target_mode"] == "all" else "Target, half", "%.*f" % (p["prec"], p["target"])),
+                     ("Reward : risk", "%.1f : 1" % p["reward_ratio"])] if p["target"] is not None else
+                    [("Target", "none, the stop trails")]),
                    action="Send live order" if self.cfg.live else "Send order", on_action=send,
                    colour=GREEN if buy else RED, hover=GREEN_HI if buy else RED_HI,
                    type_live=self.cfg.live, note=note)
