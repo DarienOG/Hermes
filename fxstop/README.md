@@ -24,6 +24,12 @@ The build needs Python from python.org (Apple's bundled Python has an outdated
 window toolkit). The built app keeps its settings and journal in
 `~/Library/Application Support/fxstop`.
 
+The **Hours** tab draws today's trading hours for every pair in Eastern time
+(busiest, active, quiet, closed), and the line under Buy and Sell says where the
+chosen pair stands right now and when it next picks up. Hours follow daylight
+saving in New York, London and Sydney automatically. The confirmation warns you
+when a pair is in its quiet hours.
+
 While the window is open it trails the stops itself. Press **Keep running 24/7**
 and a background watcher takes over, so the window can be closed.
 

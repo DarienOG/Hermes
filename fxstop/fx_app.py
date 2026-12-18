@@ -19,6 +19,7 @@ from tkinter import font as tkfont
 from tkinter import ttk
 
 import fx
+import hours
 
 PAIRS = ["EUR_USD", "GBP_USD", "USD_JPY", "AUD_USD", "USD_CAD", "USD_CHF", "NZD_USD",
          "EUR_JPY", "GBP_JPY", "EUR_GBP", "AUD_JPY", "EUR_AUD", "XAU_USD"]
@@ -105,6 +106,10 @@ def guide(cfg):
         day = None
     day_frame, day_mult = (day.timeframe, day.start_mult) if day else ("M15", 2.0)
     day_risk, day_interval = (day.risk_percent, day.interval) if day else (0.5, 15)
+    now = datetime.now(timezone.utc)
+    cutoff = cfg.friday_cutoff if cfg else 20
+    friday = ("Friday from %s: the app takes no new trades, because of the weekend gap."
+              % hours.utc_hour_in_et(cutoff, now) if cutoff is not None else "")
     return [
         ("section", "THE BASICS"),
         ("term", "Pair"),
@@ -190,6 +195,21 @@ def guide(cfg):
         ("body", "After entry the stop trails behind the best price exactly as before, measured in your own R. "
                  "There is no profit target, and no automatic exit at the end of the day or before the weekend."),
 
+        ("section", "TRADING HOURS  (EASTERN TIME)"),
+        ("body", "Forex trades from Sunday 5pm to Friday 5pm, following the business day around the world. Each pair is busiest "
+                 "when the markets of its two currencies are open together. The Hours tab draws today's hours for "
+                 "every pair, and the line under Buy and Sell says where the chosen pair stands right now."),
+    ] + [("example", "%-9s %s" % (name, span)) for name, span in hours.session_hours(now)] + [
+        ("term", "When to trade what"),
+        ("body", "Breakouts: the London open (about 3am) and the New York open (about 8am), when volume arrives. "
+                 "Support and resistance: quieter hours, when price tends to bounce inside a range."),
+        ("term", "Times to be careful"),
+        ("body", "8:30am: major US data such as jobs (first Friday of the month) and inflation.  2pm: Federal Reserve "
+                 "decisions, about eight times a year.  Around 5pm: rollover, when spreads widen.  " + friday),
+    ] + [item for pair, (_, _, note) in hours.PAIRS.items() for item in (
+        ("term", pair.replace("_", " / ")),
+        ("body", "Busiest %s.  %s" % (", ".join(hours.windows(pair, now)), note)))] + [
+
         ("section", "COSTS AND LIMITS"),
         ("term", "Margin"),
         ("body", "The deposit OANDA holds while a trade is open, a small percentage of its size. If a trade would use "
@@ -220,13 +240,14 @@ class App:
         self.tab = "open"
         self.sheet_frame = None
         root.title("Hermes FX")
-        root.geometry("1040x740")
-        root.minsize(1020, 700)
+        root.geometry("1040x800")
+        root.minsize(1020, 760)
         root.configure(bg=BG)
         pick_fonts(root)
         self.style()
         self.build()
         self.root.after(100, self.pump)
+        self.hours_loop()
         self.connect()
 
     # ------------------------------------------------------------ layout
@@ -296,7 +317,7 @@ class App:
         self.pair.set(PAIRS[0])
         self.pair.pack(anchor="w", pady=(6, 0))
         for event in ("<<ComboboxSelected>>", "<Return>", "<FocusOut>"):
-            self.pair.bind(event, lambda e: self.follow())
+            self.pair.bind(event, lambda e: (self.follow(), self.update_hours()))
 
         self.style_pick = ttk.Combobox(column("STYLE"), values=STYLES, width=6, state="readonly",
                                        font=(SANS, 14, "bold"))
@@ -319,12 +340,18 @@ class App:
         self.sell.pack(side="right", padx=10)
         self.risk = label(inner, "", 10, MUTE)
         self.risk.pack(anchor="w", pady=(12, 0))
+        line = tk.Frame(inner, bg=CARD)
+        line.pack(anchor="w", pady=(4, 0))
+        self.hours_dot = label(line, "\u25cf", 9, FAINT)
+        self.hours_dot.pack(side="left", padx=(0, 6))
+        self.hours_text = label(line, "", 10, TEXT)
+        self.hours_text.pack(side="left")
 
         # tabs
         tabs = tk.Frame(page, bg=BG)
         tabs.pack(fill="x", pady=(20, 8))
         self.tab_labels = {}
-        for key, title in (("open", "Open trades"), ("journal", "Journal"), ("guide", "Guide")):
+        for key, title in (("open", "Open trades"), ("journal", "Journal"), ("hours", "Hours"), ("guide", "Guide")):
             t = label(tabs, title, 12, MUTE, "bold", cursor="hand2")
             t.pack(side="left", padx=(0, 22))
             t.bind("<Button-1>", lambda e, k=key: self.show_tab(k))
@@ -387,8 +414,108 @@ class App:
             text.insert("end", content + "\n", kind)
         text.config(state="disabled")
 
+    # ------------------------------------------------------------ trading hours
+
+    def chosen_pair(self):
+        try:
+            return fx.normalise(self.pair.get())
+        except fx.FxError:
+            return None
+
+    def choose_pair(self, pair):
+        self.pair.set(pair)
+        self.follow()
+        self.update_hours()
+
+    def hours_loop(self):
+        self.update_hours()
+        self.root.after(30000, self.hours_loop)
+
+    def update_hours(self):
+        """The session line under the order ticket, and the Hours tab if it is showing."""
+        now = datetime.now(timezone.utc)
+        pair = self.chosen_pair()
+        if pair:
+            state, text = hours.describe(pair, now)
+            self.hours_dot.config(fg={"best": UP, "active": BLUE, "quiet": FAINT, "closed": DOWN}[state])
+            self.hours_text.config(text="%s ET   \u00b7   %s   \u00b7   %s" % (
+                hours.clock(now), hours.sessions_text(now)[:1].upper() + hours.sessions_text(now)[1:], text))
+        if self.tab == "hours":
+            self.draw_table()
+
+    def draw_hours(self):
+        body = self.fresh_body()
+        canvas = tk.Canvas(body, bg=CARD, highlightthickness=0, cursor="hand2")
+        canvas.pack(fill="both", expand=True)
+        canvas.bind("<Configure>", lambda e: self.paint_hours(canvas))
+        self.paint_hours(canvas)
+
+    def paint_hours(self, c):
+        """Today, midnight to midnight Eastern time: when each pair is busiest, active or quiet."""
+        c.delete("all")
+        width = c.winfo_width()
+        if width < 300:
+            return
+        now = datetime.now(timezone.utc)
+        day = now.astimezone(hours.ET).replace(hour=0, minute=0, second=0, microsecond=0)
+        x0, x1, top, row = 92, width - 6, 24, 17
+        span = x1 - x0
+        bottom = top + row * len(PAIRS)
+        colours = {"best": GREEN, "active": "#2b4f86", "quiet": RAISED, "closed": "#2a1c23"}
+        c.create_text(0, 8, text=day.strftime("%A").upper() + ", ET", fill=FAINT, font=(SANS, 8, "bold"), anchor="w")
+        for h in range(0, 24, 3):
+            x = x0 + span * h / 24
+            c.create_line(x, top - 2, x, bottom, fill=LINE)
+            c.create_text(x + 3, 8, text="%d%s" % (h % 12 or 12, "am" if h < 12 else "pm"),
+                          fill=FAINT, font=(SANS, 8, "bold"), anchor="w")
+        chosen = self.chosen_pair()
+        for i, pair in enumerate(PAIRS):
+            y = top + i * row
+            mine = pair == chosen
+            if mine:
+                c.create_rectangle(-1, y, width, y + row, fill=RAISED, outline="")
+            c.create_text(0, y + row / 2, text=pair.replace("_", " / "), anchor="w",
+                          fill=TEXT if mine else MUTE, font=(SANS, 9, "bold" if mine else "normal"))
+            slots = hours.timeline(pair, day)
+            start = 0
+            for j in range(1, len(slots) + 1):
+                if j == len(slots) or slots[j] != slots[start]:
+                    c.create_rectangle(x0 + span * start / 96 + 1, y + 4, x0 + span * j / 96 - 1, y + row - 4,
+                                       fill=colours[slots[start]], outline="")
+                    start = j
+        minutes = (now.astimezone(hours.ET) - day).total_seconds() / 60
+        xn = x0 + span * minutes / 1440
+        c.create_line(xn, top - 4, xn, bottom + 2, fill=TEXT, width=2)
+        c.create_text(xn, bottom + 11, text="now " + hours.clock(now), fill=TEXT, font=(SANS, 8, "bold"))
+        x = x1
+        for name in ("closed", "quiet", "active", "best"):
+            word = hours.STATUS_WORDS[name].capitalize()
+            x -= 8 + 7 * len(word)
+            c.create_text(x, bottom + 26, text=word, fill=MUTE, font=(SANS, 9), anchor="w")
+            x -= 16
+            c.create_rectangle(x, bottom + 21, x + 11, bottom + 31, fill=colours[name], outline="")
+            x -= 6
+        if chosen in hours.PAIRS:
+            note = hours.PAIRS[chosen][2]
+            c.create_text(0, bottom + 26, anchor="w", fill=TEXT, font=(SANS, 10, "bold"),
+                          text="%s   busiest %s" % (chosen.replace("_", " / "), ", ".join(hours.windows(chosen, now))))
+            c.create_text(0, bottom + 44, anchor="nw", fill=MUTE, font=(SANS, 10), width=x - 20, text=note)
+
+        def click(e):
+            i = int((e.y - top) // row)
+            if e.y >= top and 0 <= i < len(PAIRS):
+                self.choose_pair(PAIRS[i])
+        c.bind("<Button-1>", click)
+
     def draw_table(self):
-        if self.tab == "guide":
+        if self.tab == "hours":
+            now = datetime.now(timezone.utc)
+            signature = ("hours", hours.clock(now), self.chosen_pair())
+            if signature != self.shown:
+                self.shown = signature
+                self.summary.config(text="Click a pair to choose it")
+                self.draw_hours()
+        elif self.tab == "guide":
             if self.shown != ("guide",):
                 self.shown = ("guide",)
                 self.summary.config(text="")
@@ -722,6 +849,9 @@ class App:
         self.enable(True)
         buy = p["side"] == "long"
         note = "The stop is placed at OANDA together with the order."
+        if hours.status(p["name"], datetime.now(timezone.utc)) == "quiet":
+            note = ("%s is in its quiet hours: smaller moves, and the stop is sized from a quiet ATR.  "
+                    % p["name"].replace("_", "/")) + note
         if p["tight"]:
             note = "This stop is tighter than one ATR, so ordinary noise can hit it.  " + note
         if p["reduced"]:
