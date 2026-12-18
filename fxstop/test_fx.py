@@ -23,6 +23,10 @@ class Cfg:
     max_open_risk, max_daily_loss_r, max_spread_pct = 3.0, 3.0, 10.0
     max_slippage_pct, max_margin_pct, friday_cutoff = 10.0, 50.0, None
     account = "101-test"
+    style = "swing"
+
+    def for_style(self, name):
+        return self
 
 
 class FakeBroker:
@@ -44,13 +48,13 @@ class FakeBroker:
     def price(self, name, home):
         return self.bid, self.ask, True, 1.0
 
-    def market_order(self, name, units, stop, bound):
+    def market_order(self, name, units, stop, bound, style="swing"):
         fill = self.ask if float(units) > 0 else self.bid
         self.last_bound = float(bound)
         self.trades["7"] = {"id": "7", "instrument": name, "price": str(fill), "currentUnits": units,
                             "initialUnits": units, "openTime": "2026-06-01T00:00:00.000000000Z",
                             "stopLossOrder": {"price": stop},
-                            "clientExtensions": {"tag": "fxstop", "comment": "stop=" + stop}}
+                            "clientExtensions": {"tag": "fxstop", "comment": "stop=%s;style=%s" % (stop, style)}}
         return {"orderFillTransaction": {"time": "2026-06-01T00:00:00.000000000Z",
                                          "tradeOpened": {"tradeID": "7", "units": units, "price": str(fill)}}}
 
@@ -230,3 +234,77 @@ def test_risk_percent_is_capped_on_live(fx, tmp_path):
     cfg.write_text("[oanda]\ntoken=t\naccount_id=a\nlive=true\n[risk]\nrisk_percent=5\n")
     with pytest.raises(fx.FxError, match="risk_percent"):
         fx.Settings(cfg)
+
+
+def test_own_stop_is_sized_to_the_risk(fx):
+    api, cfg = FakeBroker(), Cfg()
+    cfg.max_spread_pct = 20.0
+    p = fx.plan_trade(api, cfg, "long", "EUR_USD", stop="1.0990")
+    assert p["custom"] and p["stop"] == 1.099 and not p["tight"]
+    assert int(p["units"]) == 833_333                               # 1,000 / 0.0012
+    assert p["risk_percent"] == pytest.approx(1.0, abs=0.01)
+    p = fx.plan_trade(api, cfg, "short", "EUR_USD", stop=1.1020)
+    assert p["stop"] == 1.102 and p["entry"] == 1.1000
+
+
+def test_own_stop_must_be_on_the_right_side(fx):
+    api, cfg = FakeBroker(), Cfg()
+    with pytest.raises(fx.FxError, match="below the entry"):
+        fx.plan_trade(api, cfg, "long", "EUR_USD", stop="1.1010")
+    with pytest.raises(fx.FxError, match="above the entry"):
+        fx.plan_trade(api, cfg, "short", "EUR_USD", stop="1.0990")
+    with pytest.raises(fx.FxError, match="price"):
+        fx.plan_trade(api, cfg, "long", "EUR_USD", stop="support")
+
+
+def test_stop_tighter_than_one_atr_is_flagged(fx):
+    api, cfg = FakeBroker(), Cfg()
+    cfg.max_spread_pct = 40.0
+    assert fx.plan_trade(api, cfg, "long", "EUR_USD", stop="1.0995")["tight"]
+
+
+def day_and_swing(fx, tmp_path):
+    ini = tmp_path / "c.ini"
+    ini.write_text("[oanda]\ntoken=t\naccount_id=a\n[guards]\nfriday_cutoff_utc =\n")
+    return fx.Settings(ini), fx.Settings(ini, "day")
+
+
+def test_day_style_settings(fx, tmp_path):
+    swing, day = day_and_swing(fx, tmp_path)
+    assert (swing.timeframe, swing.start_mult, swing.risk_percent, swing.interval) == ("H1", 3.0, 1.0, 60)
+    assert (day.timeframe, day.start_mult, day.risk_percent, day.interval) == ("M15", 2.0, 0.5, 15)
+    assert day.max_open_risk == swing.max_open_risk == 3.0          # account-wide limits are shared
+    with pytest.raises(fx.FxError, match="unknown style"):
+        fx.Settings(tmp_path / "c.ini", "scalp")
+
+
+def test_a_trade_keeps_its_own_style(fx, tmp_path):
+    swing, day = day_and_swing(fx, tmp_path)
+    api, said = FakeBroker(), []
+    tid = fx.open_trade(api, day, "long", "EUR_USD")
+    s = fx.load_state()[tid]
+    assert s["style"] == "day" and s["initial_stop"] == 1.0982      # 2 x ATR, not 3
+    assert fx.watch_interval(swing) == 15                           # the day trade sets the pace
+    api.bid, api.ask = 1.1042, 1.1044                               # +2R: day trail is 1 ATR behind
+    fx.tick(api, swing, said.append)                                # watcher runs on the swing config
+    assert api.stop_updates == [pytest.approx(1.1032)]              # swing rules would have said 1.1022
+
+
+def test_adopted_trade_gets_its_style_back(fx, tmp_path):
+    swing, day = day_and_swing(fx, tmp_path)
+    api = FakeBroker()
+    tid = fx.open_trade(api, day, "long", "EUR_USD")
+    fx.STATE.unlink()
+    fx.tick(api, swing, lambda m: None)
+    assert fx.load_state()[tid]["style"] == "day"
+
+
+def test_missing_style_falls_back_to_swing(fx, tmp_path):
+    swing, day = day_and_swing(fx, tmp_path)
+    api = FakeBroker()
+    tid = fx.open_trade(api, day, "long", "EUR_USD")
+    fx.update_state(lambda st: st[tid].__setitem__("style", "ghost"))
+    api.bid, api.ask = 1.1062, 1.1064
+    fx.tick(api, swing, lambda m: None)
+    assert api.stop_updates == [pytest.approx(1.1047)]              # +3R: swing trail is 1.5 ATR behind the peak
+    assert fx.watch_interval(swing) == 60

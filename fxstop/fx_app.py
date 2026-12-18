@@ -22,6 +22,7 @@ import fx
 
 PAIRS = ["EUR_USD", "GBP_USD", "USD_JPY", "AUD_USD", "USD_CAD", "USD_CHF", "NZD_USD",
          "EUR_JPY", "GBP_JPY", "EUR_GBP", "AUD_JPY", "EUR_AUD", "XAU_USD"]
+STYLES = ["swing", "day"]
 REFRESH_MS = 5000
 
 # Palette
@@ -98,6 +99,12 @@ def guide(cfg):
     open_cap = cfg.max_open_risk if cfg else 3.0
     day_cap = cfg.max_daily_loss_r if cfg else 3.0
     full_at = (start - tight) / per_r if per_r else 0
+    try:
+        day = cfg.for_style("day") if cfg else None
+    except Exception:
+        day = None
+    day_frame, day_mult = (day.timeframe, day.start_mult) if day else ("M15", 2.0)
+    day_risk, day_interval = (day.risk_percent, day.interval) if day else (0.5, 15)
     return [
         ("section", "THE BASICS"),
         ("term", "Pair"),
@@ -165,6 +172,24 @@ def guide(cfg):
         ("body", "The result you are left with if the stop is hit at its current level. It starts at -1R and climbs "
                  "as the stop trails. Once it is positive, the trade can no longer lose, gaps aside."),
 
+        ("section", "STYLES AND YOUR OWN STOP"),
+        ("term", "Style"),
+        ("body", "A named set of settings. Swing is the standard set: 1-hour candles, a first stop %g ATR away, checked "
+                 "every %ds. Day uses %s candles, a first stop %g ATR away, risks %g%% per trade and checks every %ds, "
+                 "so it suits trades that last minutes to hours. Each trade keeps the style it was opened with. "
+                 "Change either set in config.ini." % (start, cfg.interval if cfg else 60, day_frame, day_mult, day_risk, day_interval)),
+        ("term", "Your own stop"),
+        ("body", "Type a price in the Your stop box and the first stop goes exactly there, in place of the ATR distance. "
+                 "Trade size is still worked out so that hitting it costs your risk percentage. "
+                 "The natural place is just beyond the level you are trading: a little below support for a buy, "
+                 "a little above resistance for a sell. If price breaks the level, your idea was wrong and the trade is out."),
+        ("example", "Buy 1.0750, support 1.0730, stop 1.0722   ->   28 pips away"),
+        ("body", "A stop tighter than one ATR is flagged, because normal movement can reach it. "
+                 "A tight stop also means a big position for the same risk, so more leverage."),
+        ("term", "The trail still applies"),
+        ("body", "After entry the stop trails behind the best price exactly as before, measured in your own R. "
+                 "There is no profit target, and no automatic exit at the end of the day or before the weekend."),
+
         ("section", "COSTS AND LIMITS"),
         ("term", "Margin"),
         ("body", "The deposit OANDA holds while a trade is open, a small percentage of its size. If a trade would use "
@@ -195,8 +220,8 @@ class App:
         self.tab = "open"
         self.sheet_frame = None
         root.title("Hermes FX")
-        root.geometry("980x680")
-        root.minsize(940, 640)
+        root.geometry("1040x740")
+        root.minsize(1020, 700)
         root.configure(bg=BG)
         pick_fonts(root)
         self.style()
@@ -256,32 +281,44 @@ class App:
 
         # order ticket
         ticket = card(page, fill="x")
-        inner = tk.Frame(ticket, bg=CARD, padx=18, pady=16)
+        inner = tk.Frame(ticket, bg=CARD, padx=18, pady=14)
         inner.pack(fill="x")
-        left = tk.Frame(inner, bg=CARD)
-        left.pack(side="left")
-        label(left, "PAIR", 8, FAINT, "bold").pack(anchor="w")
-        self.pair = ttk.Combobox(left, values=PAIRS, width=9, font=(SANS, 14, "bold"))
+        top = tk.Frame(inner, bg=CARD)
+        top.pack(fill="x")
+
+        def column(title):
+            box = tk.Frame(top, bg=CARD)
+            box.pack(side="left", padx=(0, 22))
+            label(box, title, 8, FAINT, "bold").pack(anchor="w")
+            return box
+
+        self.pair = ttk.Combobox(column("PAIR"), values=PAIRS, width=8, font=(SANS, 14, "bold"))
         self.pair.set(PAIRS[0])
         self.pair.pack(anchor="w", pady=(6, 0))
         for event in ("<<ComboboxSelected>>", "<Return>", "<FocusOut>"):
             self.pair.bind(event, lambda e: self.follow())
 
-        mid = tk.Frame(inner, bg=CARD)
-        mid.pack(side="left", padx=26)
-        label(mid, "SPREAD", 8, FAINT, "bold").pack(anchor="w")
-        self.spread = label(mid, "\u2014", 14, TEXT, "bold", mono=True)
-        self.spread.pack(anchor="w", pady=(8, 0))
-        rule = tk.Frame(inner, bg=CARD)
-        rule.pack(side="left")
-        label(rule, "EACH TRADE", 8, FAINT, "bold").pack(anchor="w")
-        self.risk = label(rule, "", 11, MUTE, justify="left")
-        self.risk.pack(anchor="w", pady=(6, 0))
+        self.style_pick = ttk.Combobox(column("STYLE"), values=STYLES, width=6, state="readonly",
+                                       font=(SANS, 14, "bold"))
+        self.style_pick.set("swing")
+        self.style_pick.pack(anchor="w", pady=(6, 0))
+        self.style_pick.bind("<<ComboboxSelected>>", lambda e: self.restyle())
 
-        self.buy = Button(inner, "BUY", lambda: self.plan("long"), 150, 58, GREEN, GREEN_HI, "white", 9, sub="\u2014")
+        self.stop_entry = tk.Entry(column("YOUR STOP  (optional)"), width=9, bg=RAISED, fg=TEXT,
+                                   insertbackground=TEXT, relief="flat", font=(MONO, 14, "bold"),
+                                   highlightthickness=1, highlightbackground=LINE, highlightcolor=BLUE)
+        self.stop_entry.pack(anchor="w", pady=(6, 0), ipady=5)
+        self.stop_entry.bind("<KeyRelease>", lambda e: self.restyle())
+
+        self.spread = label(column("SPREAD"), "\u2014", 14, TEXT, "bold", mono=True)
+        self.spread.pack(anchor="w", pady=(11, 0))
+
+        self.buy = Button(top, "BUY", lambda: self.plan("long"), 150, 58, GREEN, GREEN_HI, "white", 9, sub="\u2014")
         self.buy.pack(side="right")
-        self.sell = Button(inner, "SELL", lambda: self.plan("short"), 150, 58, RED, RED_HI, "white", 9, sub="\u2014")
+        self.sell = Button(top, "SELL", lambda: self.plan("short"), 150, 58, RED, RED_HI, "white", 9, sub="\u2014")
         self.sell.pack(side="right", padx=10)
+        self.risk = label(inner, "", 10, MUTE)
+        self.risk.pack(anchor="w", pady=(12, 0))
 
         # tabs
         tabs = tk.Frame(page, bg=BG)
@@ -364,7 +401,7 @@ class App:
             self.summary.config(text="")
             if not self.rows:
                 return self.empty("No open trades.  Choose a pair, then Buy or Sell.")
-            self.grid_header([("Pair", 3), ("Side", 2), ("Units", 3), ("Entry", 3), ("Now", 3), ("Result", 3),
+            self.grid_header([("Pair", 3), ("Side", 2), ("Style", 2), ("Units", 3), ("Entry", 3), ("Now", 3), ("Result", 3),
                               ("Stop", 3), ("If stopped now", 3), ("", 2)])
             for i, t in enumerate(self.rows):
                 row, p = 2 + i, t["prec"]
@@ -376,19 +413,20 @@ class App:
                     return w
                 cell(0, t["instrument"].replace("_", " / "), weight="bold", mono=False)
                 cell(1, "LONG" if long else "SHORT", size=9, weight="bold", color=UP if long else DOWN, mono=False)
-                cell(2, "{:,.0f}".format(t["units"]), color=MUTE)
-                cell(3, "%.*f" % (p, t["entry"]), color=MUTE)
-                now = cell(4, "%.*f" % (p, t["now"]))
-                result = cell(5, "%+.2fR" % t["r"], weight="bold", color=UP if t["r"] > 0 else DOWN)
+                cell(2, t.get("style", "swing"), size=10, color=MUTE, mono=False)
+                cell(3, "{:,.0f}".format(t["units"]), color=MUTE)
+                cell(4, "%.*f" % (p, t["entry"]), color=MUTE)
+                now = cell(5, "%.*f" % (p, t["now"]))
+                result = cell(6, "%+.2fR" % t["r"], weight="bold", color=UP if t["r"] > 0 else DOWN)
                 self.live_cells[t["id"]] = (now, result)
                 if t["stop"] is None:
-                    cell(6, "MISSING", color=AMBER, weight="bold")
-                    cell(7, "\u2014", color=MUTE)
+                    cell(7, "MISSING", color=AMBER, weight="bold")
+                    cell(8, "\u2014", color=MUTE)
                 else:
-                    cell(6, "%.*f" % (p, t["stop"]))
-                    cell(7, "%+.2fR" % t["worst"], color=UP if t["worst"] > 0 else MUTE)
+                    cell(7, "%.*f" % (p, t["stop"]))
+                    cell(8, "%+.2fR" % t["worst"], color=UP if t["worst"] > 0 else MUTE)
                 Button(self.body, "Close", lambda t=t: self.close(t), 64, 28, fill=RAISED, hover=LINE,
-                       fg=TEXT, size=9, radius=7).grid(row=row, column=8, sticky="e")
+                       fg=TEXT, size=9, radius=7).grid(row=row, column=9, sticky="e")
         else:
             signature = ("journal", len(self.journal))
             if signature == self.shown:
@@ -505,13 +543,28 @@ class App:
         live = self.cfg.live
         self.mode.config(text="LIVE  \u00b7  REAL MONEY" if live else "PRACTICE",
                          bg=RED if live else "#16263f", fg="white" if live else "#7fb0ff")
-        self.risk.config(text="risks %g%% of the account\nstop at %g\u00d7 ATR, no take-profit"
-                         % (self.cfg.risk_percent, self.cfg.start_mult))
+        self.restyle()
         self.follow()
         if not self.started:              # the loops start once, even if settings are saved again
             self.started = True
             self.refresh()
             self.paint()
+
+    def style_cfg(self):
+        return self.cfg.for_style(self.style_pick.get())
+
+    def restyle(self):
+        """Keep the caption under the order ticket in step with the chosen style and stop."""
+        if not self.cfg:
+            return
+        try:
+            c = self.style_cfg()
+        except fx.FxError as e:
+            return self.risk.config(text=str(e), fg=DOWN)
+        first = ("first stop at your price" if self.stop_entry.get().strip()
+                 else "first stop %g\u00d7 ATR (%s)" % (c.start_mult, c.timeframe))
+        self.risk.config(fg=MUTE, text="Risks %g%% of the account   \u00b7   %s   \u00b7   stop checked every %ds"
+                                       "   \u00b7   no take-profit" % (c.risk_percent, first, c.interval))
 
     def settings(self):
         win = tk.Toplevel(self.root, bg=CARD)
@@ -611,7 +664,7 @@ class App:
         # Trail the stops ourselves unless another watcher is already doing it.
         age, pid = fx.heartbeat()
         other = age is not None and age < 2 * self.cfg.interval and pid != os.getpid()
-        if not other and time.time() - self.last_tick >= self.cfg.interval:
+        if not other and time.time() - self.last_tick >= fx.watch_interval(self.cfg):
             self.last_tick = time.time()
             fx.tick(self.api, self.cfg, say=lambda m: None)
         return fx.snapshot(self.api, self.cfg), fx.journal_rows(), other
@@ -657,14 +710,20 @@ class App:
     def plan(self, side):
         if not self.api:
             return self.settings()
-        pair = self.pair.get()
+        pair, stop = self.pair.get(), self.stop_entry.get().strip()
+        try:
+            cfg = self.style_cfg()
+        except fx.FxError as e:
+            return self.sheet("That didn't go through", [], note=str(e))
         self.enable(False)
-        self.background(lambda: fx.plan_trade(self.api, self.cfg, side, pair), self.confirm)
+        self.background(lambda: fx.plan_trade(self.api, cfg, side, pair, stop or None), self.confirm)
 
     def confirm(self, p):
         self.enable(True)
         buy = p["side"] == "long"
         note = "The stop is placed at OANDA together with the order."
+        if p["tight"]:
+            note = "This stop is tighter than one ATR, so ordinary noise can hit it.  " + note
         if p["reduced"]:
             note = "Size reduced to stay within the margin limit.  " + note
         if self.cfg.live:
@@ -675,9 +734,10 @@ class App:
             self.background(lambda: fx.send_trade(self.api, p), self.sent)
         self.sheet("%s %s %s" % ("Buy" if buy else "Sell", "{:,}".format(int(float(p["units"]))),
                                  p["name"].replace("_", " / ")),
+                   ([("Style", p["style"])] if p["style"] != "swing" else []) +
                    [("Entry, about", "%.*f" % (p["prec"], p["entry"])),
-                    ("Stop", "%.*f" % (p["prec"], p["stop"])),
-                    ("Distance to stop", "%.*f" % (p["prec"], p["distance"])),
+                    ("Stop" + (" (yours)" if p["custom"] else ""), "%.*f" % (p["prec"], p["stop"])),
+                    ("Distance to stop", "%.1f pips" % (p["distance"] / p["pip"])),
                     ("At risk", "%.2f %s  (%.2f%%)" % (p["risk"], p["currency"], p["risk_percent"]))],
                    action="Send live order" if self.cfg.live else "Send order", on_action=send,
                    colour=GREEN if buy else RED, hover=GREEN_HI if buy else RED_HI,

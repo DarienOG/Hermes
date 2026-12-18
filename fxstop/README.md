@@ -49,6 +49,28 @@ Optional: `alias fx="python3 /path/to/fxstop/fx.py"`.
 | `fx run` | The watcher, in the foreground |
 | `fx install` / `fx uninstall` | Mac: start the watcher at login, restart it if it dies, keep the Mac awake |
 
+## Styles and your own stop
+
+`fx buy EUR_USD` uses the standard ("swing") settings. Two options change that per trade:
+
+```bash
+fx buy GBP_USD --style day                 # 15-minute ATR, 2x ATR first stop, 0.5% risk, checked every 15s
+fx sell GBP_USD --stop 1.2900              # first stop at your price, e.g. just above resistance
+fx buy GBP_USD --style day --stop 1.2740   # both
+```
+
+- **`--stop PRICE`** puts the first stop exactly there and sizes the trade so hitting it costs
+  your risk percentage. It must be below the entry for a buy and above it for a sell. A stop
+  tighter than one ATR is flagged: noise can reach it, and it means a bigger position.
+- **`--style day`** is built in; change it in `[style.day]` in `config.ini`, or add your own
+  `[style.name]` section. A style can override any `[risk]` or `[guards]` setting except the two
+  account-wide limits (total open risk and the daily loss limit).
+- Each trade is tagged at the broker with its style, so the watcher keeps trailing it with the
+  right settings, and recovers that after a crash. The app has Style and Your stop boxes.
+- The watcher polls as fast as the quickest style that has a trade open.
+- **There is no automatic exit at the end of the day or before the weekend.** A day trade left
+  open keeps trailing, with a weekend gap risk. Close it yourself, or ask for a timed exit.
+
 ## How the stop works
 
 - **Initial stop**: 3 × ATR(14, H1) from the entry price. Size = 1% of NAV ÷ that

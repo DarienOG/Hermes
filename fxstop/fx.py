@@ -92,37 +92,78 @@ def r_multiple(side, entry, initial_stop, price):
 
 # ---------------------------------------------------------------- settings
 
+# Every setting a trading style may change: config key -> (attribute, converter).
+STYLE_KEYS = {
+    "risk_percent": ("risk_percent", float), "atr_period": ("atr_period", int),
+    "atr_timeframe": ("timeframe", str), "atr_multiple": ("start_mult", float),
+    "tightest_multiple": ("min_mult", float), "tighten_per_r": ("tighten_per_r", float),
+    "interval_seconds": ("interval", int), "max_spread_percent_of_stop": ("max_spread_pct", float),
+    "max_slippage_percent_of_stop": ("max_slippage_pct", float), "max_margin_percent": ("max_margin_pct", float),
+    "friday_cutoff_utc": ("friday_cutoff", lambda v: int(v) if v else None)}
+BASE_VALUES = {"risk_percent": "1.0", "atr_period": "14", "atr_timeframe": "H1", "atr_multiple": "3.0",
+               "tightest_multiple": "1.0", "tighten_per_r": "0.5", "interval_seconds": "60",
+               "max_spread_percent_of_stop": "10.0", "max_slippage_percent_of_stop": "10.0",
+               "max_margin_percent": "50.0", "friday_cutoff_utc": "20"}
+# What `--style day` changes unless [style.day] in config.ini says otherwise.
+DAY_VALUES = {"risk_percent": "0.5", "atr_timeframe": "M15", "atr_multiple": "2.0", "tighten_per_r": "0.5",
+              "tightest_multiple": "1.0", "interval_seconds": "15",
+              "max_spread_percent_of_stop": "15.0", "max_slippage_percent_of_stop": "15.0"}
+
+
 class Settings:
-    def __init__(self, path=CONFIG):
+    """Everything in config.ini. A *style* is a named set of overrides (`swing` is
+    the plain config; `day` is built in; add your own as [style.name])."""
+
+    def __init__(self, path=CONFIG, style="swing"):
         cp = configparser.ConfigParser()
         cp.read(path)
+        self.path, self.style = path, style
         o = cp["oanda"] if cp.has_section("oanda") else {}
-        r = cp["risk"] if cp.has_section("risk") else {}
         self.token = os.environ.get("OANDA_TOKEN") or o.get("token", "").strip()
         self.account = o.get("account_id", "").strip()
         # Live trading only if the config says exactly `live = true`.
         self.live = o.get("live", "false").strip().lower() == "true"
-        self.risk_percent = float(r.get("risk_percent", 1.0))
-        self.atr_period = int(r.get("atr_period", 14))
-        self.timeframe = r.get("atr_timeframe", "H1").strip()
-        self.start_mult = float(r.get("atr_multiple", 3.0))
-        self.min_mult = float(r.get("tightest_multiple", 1.0))
-        self.tighten_per_r = float(r.get("tighten_per_r", 0.5))
-        self.interval = int(r.get("interval_seconds", 60))
-        g = cp["guards"] if cp.has_section("guards") else {}
+        g = dict(cp["guards"]) if cp.has_section("guards") else {}
+        values = dict(BASE_VALUES)
+        if cp.has_section("risk"):
+            values.update(cp["risk"])
+        values.update(g)
+        if style != "swing":
+            section = "style." + style
+            if style == "day":
+                values.update(DAY_VALUES)
+            elif not cp.has_section(section):
+                raise FxError("unknown style '%s' - add a [%s] section to config.ini" % (style, section))
+            if cp.has_section(section):
+                values.update(cp[section])
+        for key, (attr, cast) in STYLE_KEYS.items():
+            setattr(self, attr, cast(str(values[key]).strip()))
+        # Account-wide limits are the same for every style.
         self.max_open_risk = float(g.get("max_open_risk_percent", 3.0))
         self.max_daily_loss_r = float(g.get("max_daily_loss_r", 3.0))
-        self.max_spread_pct = float(g.get("max_spread_percent_of_stop", 10.0))
-        self.max_slippage_pct = float(g.get("max_slippage_percent_of_stop", 10.0))
-        self.max_margin_pct = float(g.get("max_margin_percent", 50.0))
-        cutoff = g.get("friday_cutoff_utc", "20").strip()
-        self.friday_cutoff = int(cutoff) if cutoff else None
         if not 0 < self.risk_percent <= (2.0 if self.live else 10.0):
             raise FxError("risk_percent = %g is outside the allowed range (max 2 on a live account)"
                           % self.risk_percent)
         if not self.token or not self.account:
             raise FxError("No credentials. Copy config.example.ini to %s and fill in "
                           "your OANDA token and account id." % path)
+
+    def for_style(self, name):
+        return self if name == self.style else Settings(self.path, name)
+
+
+_WARNED = set()
+
+
+def style_settings(cfg, name):
+    """The settings a trade should be managed with; swing if its style has vanished from the config."""
+    try:
+        return cfg.for_style(name)
+    except FxError as e:
+        if name not in _WARNED:
+            _WARNED.add(name)
+            log("%s - managing those trades with the swing settings" % e)
+        return cfg
 
 
 def save_credentials(token, account, path=CONFIG):
@@ -213,17 +254,17 @@ class Oanda:
         except (OSError, ValueError) as e:
             raise FxError("price stream: %s" % e)
 
-    def market_order(self, name, units, stop_price, price_bound):
+    def market_order(self, name, units, stop_price, price_bound, style="swing"):
         """Fill-or-kill at no worse than `price_bound`, stop attached, trade tagged as ours."""
         return self.request("POST", self.acct + "/orders", body={"order": {
             "type": "MARKET", "instrument": name, "units": units, "timeInForce": "FOK",
             "positionFill": "DEFAULT", "priceBound": price_bound,
             "stopLossOnFill": {"price": stop_price, "timeInForce": "GTC"},
-            "tradeClientExtensions": {"tag": TAG, "comment": "stop=" + stop_price}}})
+            "tradeClientExtensions": {"tag": TAG, "comment": "stop=%s;style=%s" % (stop_price, style)}}})
 
-    def tag_trade(self, trade_id, stop_price):
+    def tag_trade(self, trade_id, stop_price, style="swing"):
         return self.request("PUT", self.acct + "/trades/%s/clientExtensions" % trade_id,
-                            body={"clientExtensions": {"tag": TAG, "comment": "stop=" + stop_price}})
+                            body={"clientExtensions": {"tag": TAG, "comment": "stop=%s;style=%s" % (stop_price, style)}})
 
     def set_stop(self, trade_id, stop_price):
         return self.request("PUT", self.acct + "/trades/%s/orders" % trade_id,
@@ -355,8 +396,11 @@ def check_guards(api, cfg, name, acct, open_now, spread, distance, now=None):
                       % (100 * at_risk / nav, cfg.max_open_risk))
 
 
-def plan_trade(api, cfg, side, pair):
-    """Work out size and stop for a new trade. Sends nothing."""
+def plan_trade(api, cfg, side, pair, stop=None):
+    """Work out size and stop for a new trade. Sends nothing.
+
+    `stop` is an optional price for the first stop (just beyond support or
+    resistance, say). Without it the stop is start_mult x ATR from the entry."""
     name = normalise(pair)
     d = 1 if side == "long" else -1
     meta = api.instrument(name)
@@ -368,8 +412,19 @@ def plan_trade(api, cfg, side, pair):
     bid, ask, tradeable, conv = api.price(name, cur)
 
     entry = ask if side == "long" else bid          # exits happen on the other side,
-    distance = cfg.start_mult * vol                 # so the spread is inside the risk
-    stop = round(entry - d * distance, prec)
+    custom = stop not in (None, "")
+    if custom:
+        try:
+            stop = round(float(stop), prec)
+        except (TypeError, ValueError):
+            raise FxError("the stop should be a price, like %.*f" % (prec, entry - d * vol * cfg.start_mult))
+        distance = (entry - stop) * d
+        if distance <= 0:
+            raise FxError("a %s stop has to be %s the entry price (%.*f)"
+                          % (side, "below" if d > 0 else "above", prec, entry))
+    else:                                           # so the spread is inside the risk
+        distance = cfg.start_mult * vol
+        stop = round(entry - d * distance, prec)
     check_guards(api, cfg, name, acct, api.open_trades(), ask - bid, distance)
 
     unit_prec = meta.get("tradeUnitsPrecision", 0)
@@ -388,7 +443,8 @@ def plan_trade(api, cfg, side, pair):
     risk = units * abs(entry - stop) * conv
     return {"name": name, "side": side, "units": ("%f" % units).rstrip("0").rstrip("."),
             "entry": entry, "stop": stop, "bound": bound, "prec": prec, "distance": distance,
-            "tradeable": tradeable, "reduced": reduced, "conv": conv,
+            "tradeable": tradeable, "reduced": reduced, "conv": conv, "style": cfg.style,
+            "custom": custom, "tight": distance < vol, "atr": vol, "pip": 10 ** meta["pipLocation"],
             "risk": risk, "risk_percent": 100 * risk / nav, "currency": cur, "nav": nav}
 
 
@@ -398,7 +454,7 @@ def send_trade(api, plan):
         raise FxError("%s is not tradeable right now (market closed?)" % plan["name"])
     prec = plan["prec"]
     resp = api.market_order(plan["name"], ("-" if plan["side"] == "short" else "") + plan["units"],
-                            "%.*f" % (prec, plan["stop"]), "%.*f" % (prec, plan["bound"]))
+                            "%.*f" % (prec, plan["stop"]), "%.*f" % (prec, plan["bound"]), plan["style"])
     opened = (resp.get("orderFillTransaction") or {}).get("tradeOpened")
     if not opened:
         cancel = resp.get("orderCancelTransaction") or resp.get("orderRejectTransaction") or {}
@@ -410,7 +466,7 @@ def send_trade(api, plan):
     units = float(opened["units"])
     record = {"instrument": plan["name"], "side": plan["side"], "units": units,
               "entry": fill, "initial_stop": plan["stop"], "peak": fill, "currency": plan["currency"],
-              "risk_amount": abs(units) * abs(fill - plan["stop"]) * plan["conv"],
+              "style": plan["style"], "risk_amount": abs(units) * abs(fill - plan["stop"]) * plan["conv"],
               "opened": resp["orderFillTransaction"]["time"]}
     update_state(lambda state: state.__setitem__(opened["tradeID"], record))
     return opened["tradeID"], fill
@@ -422,12 +478,14 @@ def adopt_orphans(api, state, open_now, say):
     cur = None
     for tid, t in open_now.items():
         ext = t.get("clientExtensions") or {}
-        if tid in state or ext.get("tag") != TAG or not ext.get("comment", "").startswith("stop="):
+        note = dict(p.split("=", 1) for p in ext.get("comment", "").split(";") if "=" in p)
+        if tid in state or ext.get("tag") != TAG or "stop" not in note:
             continue
         cur = cur or api.summary()["currency"]
-        units, entry, stop = float(t["initialUnits"]), float(t["price"]), float(ext["comment"][5:])
+        units, entry, stop = float(t["initialUnits"]), float(t["price"]), float(note["stop"])
         record = {"instrument": t["instrument"], "side": "long" if units > 0 else "short", "units": units,
                   "entry": entry, "initial_stop": stop, "peak": entry, "currency": cur,
+                  "style": note.get("style", "swing"),
                   "risk_amount": abs(units) * abs(entry - stop) * api.price(t["instrument"], cur)[3],
                   "opened": t["openTime"]}
         state[tid] = record
@@ -435,14 +493,21 @@ def adopt_orphans(api, state, open_now, say):
         say("%s %s found at the broker - now managing it" % (record["instrument"], record["side"]))
 
 
-def open_trade(api, cfg, side, pair, dry=False, confirm=input):
-    p = plan_trade(api, cfg, side, pair)
+def open_trade(api, cfg, side, pair, dry=False, confirm=input, stop=None):
+    p = plan_trade(api, cfg, side, pair, stop)
     prec = p["prec"]
     print()
-    print("  %s  %s %s   %s" % (bold(p["name"]), side, p["units"], banner(cfg)))
+    print("  %s  %s %s   %s%s" % (bold(p["name"]), side, p["units"], banner(cfg),
+                                  "" if cfg.style == "swing" else dim("   " + cfg.style + " style")))
     print("  entry  ~%.*f" % (prec, p["entry"]))
-    print("  stop    %.*f   %s" % (prec, p["stop"], dim("%.1fx ATR(%d, %s) = %.*f away" % (
-        cfg.start_mult, cfg.atr_period, cfg.timeframe, prec, p["distance"]))))
+    if p["custom"]:
+        print("  stop    %.*f   %s" % (prec, p["stop"], dim("your level, %.1f pips away (ATR %s is %.1f pips)" % (
+            p["distance"] / p["pip"], cfg.timeframe, p["atr"] / p["pip"]))))
+    else:
+        print("  stop    %.*f   %s" % (prec, p["stop"], dim("%.1fx ATR(%d, %s) = %.*f away" % (
+            cfg.start_mult, cfg.atr_period, cfg.timeframe, prec, p["distance"]))))
+    if p["tight"]:
+        print("  " + paint("this stop is tighter than one ATR - ordinary noise can hit it", "33"))
     print("  risk    %.2f %s   %s" % (p["risk"], p["currency"], dim("%.2f%% of %.2f" % (p["risk_percent"], p["nav"]))))
     if p["reduced"]:
         print("  " + paint("size reduced to stay within the margin limit", "33"))
@@ -498,6 +563,7 @@ def finish(tid, closed, say):
 
 
 def trail_one(api, cfg, tid, s, broker_trade, cur, say):
+    cfg = style_settings(cfg, s.get("style", "swing"))
     name, side = s["instrument"], s["side"]
     d = 1 if side == "long" else -1
     meta = api.instrument(name)
@@ -542,6 +608,12 @@ def heartbeat_age():
     return heartbeat()[0]
 
 
+def watch_interval(cfg):
+    """Seconds between passes: the quickest of the styles that have a trade open."""
+    names = {s.get("style", "swing") for s in load_state().values()}
+    return min([cfg.interval] + [style_settings(cfg, n).interval for n in names])
+
+
 def cmd_run(api, cfg):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     log("watcher started (%s, every %ds)" % ("LIVE" if cfg.live else "practice", cfg.interval))
@@ -553,7 +625,8 @@ def cmd_run(api, cfg):
             log("error: %s" % e)
         except Exception as e:                   # never die; the broker stop still protects
             log("unexpected: %r" % e)
-        time.sleep(max(1.0, cfg.interval - (time.time() - started)))
+        while time.time() - started < watch_interval(cfg):
+            time.sleep(1)
 
 
 def snapshot(api, cfg):
@@ -570,7 +643,7 @@ def snapshot(api, cfg):
         stop = float(order["price"]) if order else None
         rows.append({"id": tid, "instrument": s["instrument"], "side": s["side"], "units": abs(s["units"]),
                      "entry": s["entry"], "now": now, "stop": stop, "initial_stop": s["initial_stop"],
-                     "risk_amount": s.get("risk_amount", 0.0),
+                     "risk_amount": s.get("risk_amount", 0.0), "style": s.get("style", "swing"),
                      "prec": api.instrument(s["instrument"])["displayPrecision"],
                      "r": r_multiple(s["side"], s["entry"], s["initial_stop"], now),
                      "worst": r_multiple(s["side"], s["entry"], s["initial_stop"], stop) if stop else None})
@@ -683,6 +756,8 @@ def main(argv=None):
         p = sub.add_parser(side, help="open a %s with a volatility stop" % ("long" if side == "buy" else "short"))
         p.add_argument("pair")
         p.add_argument("--dry", action="store_true", help="show the plan, send nothing")
+        p.add_argument("--style", default="swing", help="swing (default), day, or your own [style.name]")
+        p.add_argument("--stop", help="your own first stop price, e.g. just beyond support or resistance")
     sub.add_parser("status", help="open trades and their stops")
     sub.add_parser("close", help="close a managed trade now").add_argument("pair")
     sub.add_parser("stats", help="journal summary in R")
@@ -695,10 +770,10 @@ def main(argv=None):
             return ap.print_help() if args.cmd is None else cmd_stats()
         if args.cmd in ("install", "uninstall"):
             return cmd_install(remove=args.cmd == "uninstall")
-        cfg = Settings()
+        cfg = Settings(style=getattr(args, "style", "swing"))
         api = Oanda(cfg.token, cfg.account, cfg.live)
         if args.cmd in ("buy", "sell"):
-            open_trade(api, cfg, "long" if args.cmd == "buy" else "short", args.pair, args.dry)
+            open_trade(api, cfg, "long" if args.cmd == "buy" else "short", args.pair, args.dry, stop=args.stop)
         elif args.cmd == "status":
             cmd_status(api, cfg)
         elif args.cmd == "close":
