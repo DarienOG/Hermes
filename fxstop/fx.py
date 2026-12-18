@@ -687,7 +687,8 @@ def open_trade(api, cfg, side, pair, dry=False, confirm=input, stop=None, ask=No
     tid, fill = send_trade(api, p)
     print("\n  %s filled at %.*f - stop is live at the broker.\n" % (paint("OK", "32"), prec, fill))
     beat = heartbeat_age()
-    if beat is None or beat > 3 * cfg.interval:
+    # Until this trade, the watcher may have been pacing itself for slower styles.
+    if beat is None or beat > 3 * max(cfg.interval, cfg.for_style("swing").interval):
         print(dim("  note: the watcher isn't running, so the stop won't trail. Start it with `fx run`.\n"))
     return tid
 
