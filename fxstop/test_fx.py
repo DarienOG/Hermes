@@ -24,6 +24,7 @@ class Cfg:
     max_slippage_pct, max_margin_pct, friday_cutoff = 10.0, 50.0, None
     account = "101-test"
     style = "swing"
+    level_buffer = 0.5
 
     def for_style(self, name):
         return self
@@ -308,3 +309,57 @@ def test_missing_style_falls_back_to_swing(fx, tmp_path):
     fx.tick(api, swing, lambda m: None)
     assert api.stop_updates == [pytest.approx(1.1047)]              # +3R: swing trail is 1.5 ATR behind the peak
     assert fx.watch_interval(swing) == 60
+
+
+def zigzag(bars=200, low=1.0950, high=1.1050, period=40):
+    """Price swinging between two levels: candles of (time, high, low, close, complete)."""
+    out = []
+    for i in range(bars):
+        phase = (i % period) / period
+        mid = low + (high - low) * (2 * phase if phase < 0.5 else 2 - 2 * phase)
+        out.append(("2026-01-01T00:00:00.000000000Z", mid + 0.0003, mid - 0.0003, mid, True))
+    return out
+
+
+def test_detector_finds_the_turning_points(fx):
+    import levels
+    candles = [(h, l, c) for _, h, l, c, _ in zigzag()]
+    found = levels.detect(candles, atr=0.0010)
+    assert [round(lv["price"], 4) for lv in found] == [1.0947, 1.1053]
+    assert found[0]["touches"] == 4 and found[1]["touches"] == 5
+    support, resistance = levels.nearest(found, 1.1000)
+    assert round(support["price"], 4) == 1.0947 and round(resistance["price"], 4) == 1.1053
+    assert levels.detect([(1.1005, 1.0995, 1.1000)] * 100, atr=0.0010) == []      # flat market: no levels
+
+
+def test_stop_choices_put_the_stop_beyond_the_level(fx):
+    api, cfg = FakeBroker(), Cfg()
+    api.candles = lambda name, granularity, count=200: zigzag()
+    ch = fx.stop_choices(api, cfg, "long", "EUR_USD")                # bid 1.1000, ask 1.1002
+    assert ch["kind"] == "support" and len(ch["levels"]) == 1
+    lv = ch["levels"][0]
+    assert round(lv["level"], 4) == 1.0947 and lv["touches"] == 4
+    half_atr_plus_spread = 0.5 * ch["atr"] + 0.0002
+    assert lv["stop"] == pytest.approx(lv["level"] - half_atr_plus_spread, abs=1e-5)
+    ch = fx.stop_choices(api, cfg, "short", "EUR_USD")
+    assert ch["kind"] == "resistance" and ch["levels"][0]["stop"] > 1.1053
+    assert ch["atr_stop"] == pytest.approx(1.1000 + 3 * ch["atr"], abs=1e-5)
+
+
+def test_stop_level_option_and_asking(fx):
+    api, cfg = FakeBroker(), Cfg()
+    api.candles = lambda name, granularity, count=200: zigzag()
+    level_stop = fx.stop_choices(api, cfg, "long", "EUR_USD")["levels"][0]["stop"]
+    tid = fx.open_trade(api, cfg, "long", "EUR_USD", stop="level")
+    assert fx.load_state()[tid]["initial_stop"] == level_stop
+    # Asked on the command line: "1" picks the first level, "a" the ATR stop, anything else is a price.
+    assert fx.ask_stop(api, cfg, "short", "GBP_USD", ask=lambda prompt: "1") > 1.1053
+    assert fx.ask_stop(api, cfg, "short", "GBP_USD", ask=lambda prompt: "a") is None
+    assert fx.ask_stop(api, cfg, "short", "GBP_USD", ask=lambda prompt: "1.1100") == "1.1100"
+
+
+def test_no_level_on_that_side(fx):
+    api, cfg = FakeBroker(), Cfg()                                   # flat candles: nothing to find
+    assert fx.stop_choices(api, cfg, "long", "EUR_USD")["levels"] == []
+    with pytest.raises(fx.FxError, match="no clear support"):
+        fx.open_trade(api, cfg, "long", "EUR_USD", stop="level")

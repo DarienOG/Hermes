@@ -77,6 +77,29 @@ fx buy GBP_USD --style day --stop 1.2740   # both
 - **There is no automatic exit at the end of the day or before the weekend.** A day trade left
   open keeps trailing, with a weekend gap risk. Close it yourself, or ask for a timed exit.
 
+## Support and resistance
+
+The app detects support and resistance from the last 500 candles of the style's
+timeframe: it marks swing highs and lows, groups those within about a third of an
+ATR, and keeps the groups price has turned at twice or more (`levels.py`).
+
+```bash
+fx levels EUR_USD                 # list the detected levels
+fx buy EUR_USD                    # asks where the first stop goes
+fx buy EUR_USD --stop level       # just beyond the nearest support, no question
+fx buy EUR_USD --stop atr         # the standard ATR stop, no question
+fx buy EUR_USD --stop 1.0700      # your own price
+```
+
+Each time you buy or sell, in the app or on the command line, you choose the first stop:
+just beyond a detected level (up to three are offered), the standard ATR distance, or a
+price you type. A stop beyond a level sits `level_buffer_atr` (0.5) ATRs plus the spread
+past it. The size always follows from the stop, so the risk percentage stays the same.
+The app also shows the nearest resistance and support beside the pair.
+
+The levels are found by rule from past prices. They are places to watch, not predictions,
+and the detector has not been tested for whether trading them is profitable.
+
 ## How the stop works
 
 - **Initial stop**: 3 × ATR(14, H1) from the entry price. Size = 1% of NAV ÷ that

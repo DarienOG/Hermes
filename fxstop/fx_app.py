@@ -106,6 +106,7 @@ def guide(cfg):
         day = None
     day_frame, day_mult = (day.timeframe, day.start_mult) if day else ("M15", 2.0)
     day_risk, day_interval = (day.risk_percent, day.interval) if day else (0.5, 15)
+    buffer = cfg.level_buffer if cfg else 0.5
     now = datetime.now(timezone.utc)
     cutoff = cfg.friday_cutoff if cfg else 20
     friday = ("Friday from %s: the app takes no new trades, because of the weekend gap."
@@ -183,12 +184,23 @@ def guide(cfg):
                  "every %ds. Day uses %s candles, a first stop %g ATR away, risks %g%% per trade and checks every %ds, "
                  "so it suits trades that last minutes to hours. Each trade keeps the style it was opened with. "
                  "Change either set in config.ini." % (start, cfg.interval if cfg else 60, day_frame, day_mult, day_risk, day_interval)),
-        ("term", "Your own stop"),
-        ("body", "Type a price in the Your stop box and the first stop goes exactly there, in place of the ATR distance. "
-                 "Trade size is still worked out so that hitting it costs your risk percentage. "
-                 "The natural place is just beyond the level you are trading: a little below support for a buy, "
-                 "a little above resistance for a sell. If price breaks the level, your idea was wrong and the trade is out."),
-        ("example", "Buy 1.0750, support 1.0730, stop 1.0722   ->   28 pips away"),
+        ("term", "Support and resistance"),
+        ("body", "Support is a price where falling markets have turned back up; resistance is where rising markets "
+                 "have turned back down. The app finds them from the last 500 candles of the style's timeframe: "
+                 "it marks every swing high and swing low, groups the ones within about a third of an ATR of each "
+                 "other, and keeps the groups price has turned at twice or more. The same level counts either way, "
+                 "because old resistance often becomes support once price is above it."),
+        ("body", "The nearest level above and below the price is shown beside the pair, with its number of touches. "
+                 "More touches and more recent touches make a level more meaningful. These are found by rule from "
+                 "past prices: they are places to watch, not predictions."),
+        ("term", "Choosing the first stop"),
+        ("body", "Each time you press Buy or Sell, the app asks where the first stop should go:"),
+        ("example", "Beyond a level   just past the nearest support (for a buy) or resistance (for a sell)"),
+        ("example", "Standard         the style's ATR distance from the entry"),
+        ("example", "Your own level   any price you type"),
+        ("body", "A stop beyond a level sits %g ATR plus the spread past it, so a brief poke through the level "
+                 "does not end the trade. Whichever you pick, the size is worked out so that hitting the stop "
+                 "costs your risk percentage. If price breaks the level, the idea was wrong and the trade is out." % buffer),
         ("body", "A stop tighter than one ATR is flagged, because normal movement can reach it. "
                  "A tight stop also means a big position for the same risk, so more leverage."),
         ("term", "The trail still applies"),
@@ -239,6 +251,7 @@ class App:
         self.last_beat = 0.0
         self.tab = "open"
         self.sheet_frame = None
+        self.stop_label = "Stop"
         root.title("Hermes FX")
         root.geometry("1040x800")
         root.minsize(1020, 760)
@@ -317,19 +330,19 @@ class App:
         self.pair.set(PAIRS[0])
         self.pair.pack(anchor="w", pady=(6, 0))
         for event in ("<<ComboboxSelected>>", "<Return>", "<FocusOut>"):
-            self.pair.bind(event, lambda e: (self.follow(), self.update_hours()))
+            self.pair.bind(event, lambda e: (self.follow(), self.update_hours(), self.load_levels()))
 
         self.style_pick = ttk.Combobox(column("STYLE"), values=STYLES, width=6, state="readonly",
                                        font=(SANS, 14, "bold"))
         self.style_pick.set("swing")
         self.style_pick.pack(anchor="w", pady=(6, 0))
-        self.style_pick.bind("<<ComboboxSelected>>", lambda e: self.restyle())
+        self.style_pick.bind("<<ComboboxSelected>>", lambda e: (self.restyle(), self.load_levels()))
 
-        self.stop_entry = tk.Entry(column("YOUR STOP  (optional)"), width=9, bg=RAISED, fg=TEXT,
-                                   insertbackground=TEXT, relief="flat", font=(MONO, 14, "bold"),
-                                   highlightthickness=1, highlightbackground=LINE, highlightcolor=BLUE)
-        self.stop_entry.pack(anchor="w", pady=(6, 0), ipady=5)
-        self.stop_entry.bind("<KeyRelease>", lambda e: self.restyle())
+        box = column("RESISTANCE  /  SUPPORT")
+        self.resistance = label(box, "\u2014", 11, DOWN, mono=True)
+        self.resistance.pack(anchor="w", pady=(5, 0))
+        self.support = label(box, "\u2014", 11, UP, mono=True)
+        self.support.pack(anchor="w")
 
         self.spread = label(column("SPREAD"), "\u2014", 14, TEXT, "bold", mono=True)
         self.spread.pack(anchor="w", pady=(11, 0))
@@ -414,6 +427,108 @@ class App:
             text.insert("end", content + "\n", kind)
         text.config(state="disabled")
 
+    # ------------------------------------------------------------ support and resistance
+
+    def levels_loop(self):
+        self.load_levels()
+        self.root.after(60000, self.levels_loop)
+
+    def load_levels(self):
+        """Fetch the nearest support and resistance for the chosen pair and style."""
+        pair = self.chosen_pair()
+        if not (self.api and pair):
+            return
+        try:
+            cfg = self.style_cfg()
+        except fx.FxError:
+            return
+
+        def work():
+            try:
+                return pair, cfg.style, fx.find_levels(self.api, cfg, pair)
+            except Exception:
+                return pair, cfg.style, None
+        self.background(work, self.show_levels)
+
+    def show_levels(self, result):
+        pair, style, info = result
+        if pair != self.chosen_pair() or style != self.style_pick.get():
+            return                            # the choice changed while this was loading
+        if not info:
+            self.resistance.config(text="\u2014")
+            self.support.config(text="\u2014")
+            return
+        import levels
+        support, resistance = levels.nearest(info["levels"], info["mid"])
+        for widget, lv in ((self.resistance, resistance), (self.support, support)):
+            widget.config(text="%.*f  \u00d7%d" % (info["prec"], lv["price"], lv["touches"]) if lv else "none found")
+
+    def stop_sheet(self, ch, cfg):
+        """Ask where the first stop goes: beyond a detected level, the standard ATR distance, or a typed price."""
+        self.enable(True)
+        self.dismiss()
+        buy = ch["side"] == "long"
+        prec, pip = ch["prec"], ch["pip"]
+        frame = tk.Frame(self.page, bg=RAISED, highlightthickness=1, highlightbackground=FAINT)
+        frame.place(relx=0.5, rely=0.47, anchor="center")
+        self.sheet_frame = frame
+        inner = tk.Frame(frame, bg=RAISED, padx=28, pady=24)
+        inner.pack()
+        label(inner, "Where should the first stop go?", 16, TEXT, "bold").pack(anchor="w")
+        label(inner, "%s %s   \u00b7   entry about %.*f   \u00b7   size follows from the stop you pick" % (
+            "Buy" if buy else "Sell", ch["name"].replace("_", " / "), prec, ch["entry"]), 10, MUTE).pack(
+            anchor="w", pady=(4, 12))
+        grid = tk.Frame(inner, bg=RAISED)
+        grid.pack(fill="x")
+        grid.columnconfigure(1, weight=1)
+
+        def go(stop, described):
+            self.dismiss()
+            self.stop_label = described
+            self.enable(False)
+            self.background(lambda: fx.plan_trade(self.api, cfg, ch["side"], ch["name"], stop), self.confirm)
+
+        def option(r, title, sub, sub_colour=MUTE):
+            box = tk.Frame(grid, bg=RAISED)
+            box.grid(row=r, column=0, sticky="w", pady=7, padx=(0, 34))
+            label(box, title, 12, TEXT, "bold").pack(anchor="w")
+            label(box, sub, 9, sub_colour).pack(anchor="w")
+
+        def stop_cell(r, stop, distance, command):
+            label(grid, "stop %.*f    %.1f pips" % (prec, stop, distance / pip), 11, TEXT, mono=True).grid(
+                row=r, column=1, sticky="e", padx=(0, 18))
+            Button(grid, "Use", command, 64, 30, LINE, FAINT, TEXT, 10, radius=7).grid(row=r, column=2, sticky="e")
+
+        where, kind = ("Below", "support") if buy else ("Above", "resistance")
+        r = 0
+        for lv in ch["levels"]:
+            sub = "%d touches, last %s" % (lv["touches"], fx.ago(lv["age_minutes"]))
+            option(r, "%s %s %.*f" % (where, kind, prec, lv["level"]),
+                   sub + ("   \u00b7   tighter than 1 ATR" if lv["tight"] else ""), AMBER if lv["tight"] else MUTE)
+            stop_cell(r, lv["stop"], lv["distance"],
+                      lambda lv=lv: go(lv["stop"], "Stop, %s %s" % (where.lower(), kind)))
+            r += 1
+        if not ch["levels"]:
+            option(r, "No clear %s %s the price" % (kind, where.lower()),
+                   "Nothing turned price there at least twice in the last 500 %s candles" % ch["timeframe"])
+            r += 1
+        option(r, "Standard distance", "%g\u00d7 ATR (%s), the usual first stop" % (ch["start_mult"], ch["timeframe"]))
+        stop_cell(r, ch["atr_stop"], ch["atr_distance"], lambda: go(None, "Stop"))
+        r += 1
+        option(r, "Your own level", "Type the price for the stop")
+        own = tk.Entry(grid, width=10, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat", font=(MONO, 12),
+                       highlightthickness=1, highlightbackground=LINE, highlightcolor=BLUE, justify="right")
+        own.grid(row=r, column=1, sticky="e", padx=(0, 18), ipady=4)
+
+        def use_own():
+            if own.get().strip():
+                go(own.get().strip(), "Stop, your level")
+        own.bind("<Return>", lambda e: use_own())
+        Button(grid, "Use", use_own, 64, 30, LINE, FAINT, TEXT, 10, radius=7).grid(row=r, column=2, sticky="e")
+        buttons = tk.Frame(inner, bg=RAISED)
+        buttons.pack(fill="x", pady=(16, 0))
+        Button(buttons, "Cancel", self.dismiss, 92, 36, RAISED, LINE, MUTE, 11).pack(side="right")
+
     # ------------------------------------------------------------ trading hours
 
     def chosen_pair(self):
@@ -426,6 +541,7 @@ class App:
         self.pair.set(pair)
         self.follow()
         self.update_hours()
+        self.load_levels()
 
     def hours_loop(self):
         self.update_hours()
@@ -674,6 +790,7 @@ class App:
         self.follow()
         if not self.started:              # the loops start once, even if settings are saved again
             self.started = True
+            self.levels_loop()
             self.refresh()
             self.paint()
 
@@ -688,10 +805,9 @@ class App:
             c = self.style_cfg()
         except fx.FxError as e:
             return self.risk.config(text=str(e), fg=DOWN)
-        first = ("first stop at your price" if self.stop_entry.get().strip()
-                 else "first stop %g\u00d7 ATR (%s)" % (c.start_mult, c.timeframe))
-        self.risk.config(fg=MUTE, text="Risks %g%% of the account   \u00b7   %s   \u00b7   stop checked every %ds"
-                                       "   \u00b7   no take-profit" % (c.risk_percent, first, c.interval))
+        self.risk.config(fg=MUTE, text="Risks %g%% of the account   \u00b7   first stop: a level, %g\u00d7 ATR (%s) "
+                                       "or your price, you choose   \u00b7   checked every %ds   \u00b7   no take-profit"
+                                       % (c.risk_percent, c.start_mult, c.timeframe, c.interval))
 
     def settings(self):
         win = tk.Toplevel(self.root, bg=CARD)
@@ -837,13 +953,13 @@ class App:
     def plan(self, side):
         if not self.api:
             return self.settings()
-        pair, stop = self.pair.get(), self.stop_entry.get().strip()
+        pair = self.pair.get()
         try:
             cfg = self.style_cfg()
         except fx.FxError as e:
             return self.sheet("That didn't go through", [], note=str(e))
         self.enable(False)
-        self.background(lambda: fx.plan_trade(self.api, cfg, side, pair, stop or None), self.confirm)
+        self.background(lambda: fx.stop_choices(self.api, cfg, side, pair), lambda ch: self.stop_sheet(ch, cfg))
 
     def confirm(self, p):
         self.enable(True)
@@ -866,7 +982,7 @@ class App:
                                  p["name"].replace("_", " / ")),
                    ([("Style", p["style"])] if p["style"] != "swing" else []) +
                    [("Entry, about", "%.*f" % (p["prec"], p["entry"])),
-                    ("Stop" + (" (yours)" if p["custom"] else ""), "%.*f" % (p["prec"], p["stop"])),
+                    (self.stop_label, "%.*f" % (p["prec"], p["stop"])),
                     ("Distance to stop", "%.1f pips" % (p["distance"] / p["pip"])),
                     ("At risk", "%.2f %s  (%.2f%%)" % (p["risk"], p["currency"], p["risk_percent"]))],
                    action="Send live order" if self.cfg.live else "Send order", on_action=send,

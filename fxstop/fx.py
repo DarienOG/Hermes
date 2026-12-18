@@ -34,6 +34,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 FROZEN = getattr(sys, "frozen", False)       # True inside the built .app
+import levels
+
 HOME = Path(os.environ.get("FX_HOME") or (
     Path.home() / "Library/Application Support/fxstop" if FROZEN else Path(__file__).resolve().parent))
 HOME.mkdir(parents=True, exist_ok=True)
@@ -99,11 +101,12 @@ STYLE_KEYS = {
     "tightest_multiple": ("min_mult", float), "tighten_per_r": ("tighten_per_r", float),
     "interval_seconds": ("interval", int), "max_spread_percent_of_stop": ("max_spread_pct", float),
     "max_slippage_percent_of_stop": ("max_slippage_pct", float), "max_margin_percent": ("max_margin_pct", float),
-    "friday_cutoff_utc": ("friday_cutoff", lambda v: int(v) if v else None)}
+    "friday_cutoff_utc": ("friday_cutoff", lambda v: int(v) if v else None),
+    "level_buffer_atr": ("level_buffer", float)}
 BASE_VALUES = {"risk_percent": "1.0", "atr_period": "14", "atr_timeframe": "H1", "atr_multiple": "3.0",
                "tightest_multiple": "1.0", "tighten_per_r": "0.5", "interval_seconds": "60",
                "max_spread_percent_of_stop": "10.0", "max_slippage_percent_of_stop": "10.0",
-               "max_margin_percent": "50.0", "friday_cutoff_utc": "20"}
+               "max_margin_percent": "50.0", "friday_cutoff_utc": "20", "level_buffer_atr": "0.5"}
 # What `--style day` changes unless [style.day] in config.ini says otherwise.
 DAY_VALUES = {"risk_percent": "0.5", "atr_timeframe": "M15", "atr_multiple": "2.0", "tighten_per_r": "0.5",
               "tightest_multiple": "1.0", "interval_seconds": "15",
@@ -396,6 +399,73 @@ def check_guards(api, cfg, name, acct, open_now, spread, distance, now=None):
                       % (100 * at_risk / nav, cfg.max_open_risk))
 
 
+BAR_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H2": 120, "H4": 240, "H8": 480, "D": 1440}
+
+
+def find_levels(api, cfg, pair):
+    """Support and resistance for a pair, from the last 500 candles of the style's timeframe."""
+    name = normalise(pair)
+    meta = api.instrument(name)
+    raw = api.candles(name, cfg.timeframe, 500)
+    done = [(h, l, c) for _, h, l, c, complete in raw if complete]
+    vol = atr(done, cfg.atr_period)
+    return {"name": name, "prec": meta["displayPrecision"], "pip": 10 ** meta["pipLocation"], "atr": vol,
+            "mid": raw[-1][3], "timeframe": cfg.timeframe, "bar_minutes": BAR_MINUTES.get(cfg.timeframe, 60),
+            "levels": levels.detect(done, vol)}
+
+
+def stop_choices(api, cfg, side, pair):
+    """The ways to place the first stop for a new trade: just beyond each nearby
+    detected level, or the standard ATR distance. Sends nothing."""
+    info = find_levels(api, cfg, pair)
+    d = 1 if side == "long" else -1
+    prec, vol = info["prec"], info["atr"]
+    bid, ask, _, _ = api.price(info["name"], api.summary()["currency"])
+    entry = ask if side == "long" else bid
+    # The stop goes a buffer beyond the level, so a brief poke through it does not
+    # end the trade. The spread is added because a stop triggers on the far side of it.
+    buffer = cfg.level_buffer * vol + (ask - bid)
+    beyond = [lv for lv in info["levels"] if (bid - lv["price"] if d > 0 else lv["price"] - ask) > 0]
+    choices = []
+    for lv in sorted(beyond, key=lambda lv: abs(entry - lv["price"]))[:3]:
+        stop = round(lv["price"] - d * buffer, prec)
+        choices.append({"level": lv["price"], "touches": lv["touches"], "stop": stop,
+                        "age_minutes": lv["age"] * info["bar_minutes"],
+                        "distance": (entry - stop) * d, "tight": (entry - stop) * d < vol})
+    atr_stop = round(entry - d * cfg.start_mult * vol, prec)
+    return {"name": info["name"], "side": side, "entry": entry, "prec": prec, "pip": info["pip"], "atr": vol,
+            "timeframe": cfg.timeframe, "start_mult": cfg.start_mult, "kind": "support" if d > 0 else "resistance",
+            "levels": choices, "atr_stop": atr_stop, "atr_distance": (entry - atr_stop) * d}
+
+
+def ago(minutes):
+    return "%dd ago" % (minutes // 1440) if minutes >= 2880 else "%dh ago" % (minutes // 60) if minutes >= 60 \
+        else "under an hour ago"
+
+
+def ask_stop(api, cfg, side, pair, ask=input):
+    """Command line: ask where the first stop should go. Returns a price, or None for the ATR stop."""
+    ch = stop_choices(api, cfg, side, pair)
+    prec, pip = ch["prec"], ch["pip"]
+    where = "below" if side == "long" else "above"
+    print("\n  Where should the first stop go?")
+    for i, lv in enumerate(ch["levels"], 1):
+        print("    %d  %s %s %.*f   %s   stop %.*f   %.1f pips%s" % (
+            i, where, ch["kind"], prec, lv["level"],
+            dim("%d touches, last %s" % (lv["touches"], ago(lv["age_minutes"]))), prec, lv["stop"],
+            lv["distance"] / pip, paint("   tighter than 1 ATR", "33") if lv["tight"] else ""))
+    if not ch["levels"]:
+        print(dim("       no clear %s found %s the price" % (ch["kind"], where)))
+    print("    a  %gx ATR (%s)   stop %.*f   %.1f pips   %s" % (
+        ch["start_mult"], ch["timeframe"], prec, ch["atr_stop"], ch["atr_distance"] / pip, dim("the standard stop")))
+    answer = ask("       or type a price  > ").strip().lower()
+    if answer in ("", "a"):
+        return None
+    if answer.isdigit() and 1 <= int(answer) <= len(ch["levels"]):
+        return ch["levels"][int(answer) - 1]["stop"]
+    return answer
+
+
 def plan_trade(api, cfg, side, pair, stop=None):
     """Work out size and stop for a new trade. Sends nothing.
 
@@ -493,7 +563,18 @@ def adopt_orphans(api, state, open_now, say):
         say("%s %s found at the broker - now managing it" % (record["instrument"], record["side"]))
 
 
-def open_trade(api, cfg, side, pair, dry=False, confirm=input, stop=None):
+def open_trade(api, cfg, side, pair, dry=False, confirm=input, stop=None, ask=None):
+    """`stop` is a price, "atr" for the standard stop, or "level" for the nearest
+    detected level. With no `stop`, `ask` (if given) asks which to use."""
+    if stop == "level":
+        found = stop_choices(api, cfg, side, pair)
+        if not found["levels"]:
+            raise FxError("no clear %s found %s the price" % (found["kind"], "below" if side == "long" else "above"))
+        stop = found["levels"][0]["stop"]
+    elif stop == "atr":
+        stop = None
+    elif stop is None and ask:
+        stop = ask_stop(api, cfg, side, pair, ask)
     p = plan_trade(api, cfg, side, pair, stop)
     prec = p["prec"]
     print()
@@ -501,7 +582,7 @@ def open_trade(api, cfg, side, pair, dry=False, confirm=input, stop=None):
                                   "" if cfg.style == "swing" else dim("   " + cfg.style + " style")))
     print("  entry  ~%.*f" % (prec, p["entry"]))
     if p["custom"]:
-        print("  stop    %.*f   %s" % (prec, p["stop"], dim("your level, %.1f pips away (ATR %s is %.1f pips)" % (
+        print("  stop    %.*f   %s" % (prec, p["stop"], dim("chosen level, %.1f pips away (ATR %s is %.1f pips)" % (
             p["distance"] / p["pip"], cfg.timeframe, p["atr"] / p["pip"]))))
     else:
         print("  stop    %.*f   %s" % (prec, p["stop"], dim("%.1fx ATR(%d, %s) = %.*f away" % (
@@ -672,6 +753,21 @@ def cmd_status(api, cfg):
     print()
 
 
+def cmd_levels(api, cfg, pair):
+    info = find_levels(api, cfg, pair)
+    prec = info["prec"]
+    print("\n  %s   %s candles   now %.*f\n" % (bold(info["name"]), info["timeframe"], prec, info["mid"]))
+    if not info["levels"]:
+        print(dim("  no clear levels found\n"))
+    for lv in reversed(info["levels"]):
+        above = lv["price"] > info["mid"]
+        print("  %s  %.*f   %s" % (paint("resistance", "31") if above else paint("support   ", "32"), prec, lv["price"],
+                                 dim("%d touches, last %s, %.1f pips away" % (
+                                     lv["touches"], ago(lv["age"] * info["bar_minutes"]),
+                                     abs(lv["price"] - info["mid"]) / info["pip"]))))
+    print()
+
+
 def cmd_close(api, cfg, pair):
     name = normalise(pair)
     ids = [tid for tid, s in load_state().items() if s["instrument"] == name]
@@ -757,7 +853,11 @@ def main(argv=None):
         p.add_argument("pair")
         p.add_argument("--dry", action="store_true", help="show the plan, send nothing")
         p.add_argument("--style", default="swing", help="swing (default), day, or your own [style.name]")
-        p.add_argument("--stop", help="your own first stop price, e.g. just beyond support or resistance")
+        p.add_argument("--stop", help="first stop: a price, 'level' (nearest detected support or resistance) "
+                                      "or 'atr' (the standard stop). Without it you are asked.")
+    lv = sub.add_parser("levels", help="detected support and resistance for a pair")
+    lv.add_argument("pair")
+    lv.add_argument("--style", default="swing")
     sub.add_parser("status", help="open trades and their stops")
     sub.add_parser("close", help="close a managed trade now").add_argument("pair")
     sub.add_parser("stats", help="journal summary in R")
@@ -773,7 +873,10 @@ def main(argv=None):
         cfg = Settings(style=getattr(args, "style", "swing"))
         api = Oanda(cfg.token, cfg.account, cfg.live)
         if args.cmd in ("buy", "sell"):
-            open_trade(api, cfg, "long" if args.cmd == "buy" else "short", args.pair, args.dry, stop=args.stop)
+            open_trade(api, cfg, "long" if args.cmd == "buy" else "short", args.pair, args.dry, stop=args.stop,
+                       ask=input if sys.stdin.isatty() else None)
+        elif args.cmd == "levels":
+            cmd_levels(api, cfg, args.pair)
         elif args.cmd == "status":
             cmd_status(api, cfg)
         elif args.cmd == "close":

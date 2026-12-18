@@ -17,7 +17,7 @@ def test_winter_evening_is_the_asian_session():
     assert hours.status("EUR_USD", t) == "quiet"
     assert hours.status("AUD_JPY", t) == "best"
     s, text = hours.describe("EUR_USD", t)
-    assert text == "EUR/USD is quiet now, with smaller moves. Picks up at 3:00am (in 7h 15m), busiest from 8:00am."
+    assert text == "EUR/USD is quiet now. Picks up at 3:00am (in 7h 15m), busiest from 8:00am."
 
 
 def test_overlap_is_eight_to_noon_eastern_in_winter_and_summer():

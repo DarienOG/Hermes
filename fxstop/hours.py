@@ -145,7 +145,7 @@ def describe(pair, t):
     if s == "active":
         return s, "%s is active. Busiest from %s (in %s)." % (name, when(t, best), until(t, best))
     up = next_time(pair, t, lambda x: x in ("active", "best"))
-    text = "%s is quiet now, with smaller moves. Picks up at %s (in %s)" % (name, when(t, up), until(t, up))
+    text = "%s is quiet now. Picks up at %s (in %s)" % (name, when(t, up), until(t, up))
     if best and best != up:
         text += ", busiest from %s" % when(t, best)
     return s, text + "."
